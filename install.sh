@@ -4,6 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/hopsmith/vpn-box/main/install.sh | sudo bash
 #   sudo bash install.sh              # из клона репозитория
 # или при первой загрузке через cloud-init (см. cloud-init/user-data.example).
+# Повторный запуск — обновление: настройки, подписки, серверы и сети Wi-Fi сохраняются.
+# С версии 1.2.0 обновляться можно и кнопкой в панели или командой «sudo vpnbox update».
 # Параметры: install.sh --help. Подробный журнал: /var/log/vpnbox-install.log
 #
 # Сценарий целиком состоит из функций и запускается последней строкой: при «curl | bash»
@@ -38,6 +40,9 @@ vpn-box — установщик VPN-шлюза для Raspberry Pi.
   --from-dir ПАПКА   установить из папки с исходниками
   -h, --help         эта справка
 
+Повторная установка обновляет vpn-box и сохраняет настройки. Уже установленный vpn-box
+обновляется и так: кнопкой в панели (раздел «Обновление») или командой sudo vpnbox update.
+
 Подробный журнал установки: $LOG
 EOF
 }
@@ -65,34 +70,39 @@ fetch_source() {   # скачать исходники с GitHub и запуст
   exec bash "$dir/install.sh" --from-dir "$dir" </dev/null
 }
 
-install_mihomo() {   # vendor/mihomo → уже установленный → скачать проверенную версию
-  local arch var sum name tmp
+install_mihomo() {   # vendor/mihomo → уже стоит эта версия → скачать проверенную (обновить)
+  local arch var sum name tmp cur
   if [ -f "$SRC/vendor/mihomo" ]; then
     install -m755 "$SRC/vendor/mihomo" /usr/local/bin/mihomo
     say "mihomo: из vendor/mihomo"
     return 0
   fi
-  if [ -x /usr/local/bin/mihomo ] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
-    say "mihomo уже установлен, оставляю: $(/usr/local/bin/mihomo -v 2>/dev/null | head -n 1)"
-    return 0
-  fi
+  cur="$(/usr/local/bin/mihomo -v 2>/dev/null | head -n 1 || true)"   # «Mihomo Meta v1.19.32 linux arm64 …»
+  case " $cur " in *" $MIHOMO_VERSION "*) say "mihomo $MIHOMO_VERSION уже установлен"; return 0 ;; esac
   case "$(uname -m)" in
     aarch64|arm64) arch=arm64 ;;
     armv7l|armv7*) arch=armv7 ;;
     x86_64|amd64)  arch=amd64 ;;
-    *) die "нет проверенной сборки mihomo для $(uname -m): положите её в vendor/mihomo (см. vendor/README.md)" ;;
+    *) [ -n "$cur" ] && { say "нет проверенной сборки mihomo для $(uname -m) — оставляю установленный: $cur"; return 0; }
+       die "нет проверенной сборки mihomo для $(uname -m): положите её в vendor/mihomo (см. vendor/README.md)" ;;
   esac
   var="MIHOMO_SHA256_$arch"; sum="${!var}"
   name="mihomo-linux-$arch-$MIHOMO_VERSION.gz"
   command -v curl >/dev/null 2>&1 || die "нужен curl"
   say "скачиваю mihomo $MIHOMO_VERSION ($arch) и сверяю контрольную сумму"
   tmp="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$tmp/$name" "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/$name" \
-    || die "не удалось скачать $name — без интернета положите mihomo в vendor/mihomo (см. vendor/README.md)"
+  if ! curl -fsSL --retry 3 --max-time 600 -o "$tmp/$name" \
+       "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/$name"; then
+    rm -rf "$tmp"
+    # без интернета обновление mihomo подождёт: рабочий уже установлен
+    [ -n "$cur" ] && { say "не удалось скачать mihomo $MIHOMO_VERSION — оставляю установленный: $cur"; return 0; }
+    die "не удалось скачать $name — без интернета положите mihomo в vendor/mihomo (см. vendor/README.md)"
+  fi
   echo "$sum  $tmp/$name" | sha256sum -c - >/dev/null || die "контрольная сумма $name не совпала — mihomo не установлен"
   gunzip -c "$tmp/$name" > "$tmp/mihomo"
   install -m755 "$tmp/mihomo" /usr/local/bin/mihomo
   rm -rf "$tmp"
+  if [ -n "$cur" ]; then say "mihomo обновлён до $MIHOMO_VERSION (был: $cur)"; fi
 }
 
 fetch_verified() {   # $1 — имя архива, $2 — адрес, $3 — SHA-256, $4 — куда; сначала ищем в vendor/
@@ -154,6 +164,19 @@ install_dpi() {   # движки режима «Без VPN»: ByeDPI (ciadpi) и
   return 0
 }
 
+install_package() {   # пакет vpnbox → /usr/local/lib/vpnbox: новая копия рядом, на место — переименованием
+  local lib=/usr/local/lib/vpnbox
+  rm -rf "$lib.new" "$lib.old"
+  mkdir -p "$lib.new"
+  cp -R "$SRC/vpnbox" "$lib.new/vpnbox"
+  find "$lib.new" -name __pycache__ -prune -exec rm -rf {} +
+  chown -R root:root "$lib.new"
+  chmod -R u=rwX,go=rX "$lib.new"
+  if [ -d "$lib" ]; then mv "$lib" "$lib.old"; fi
+  mv "$lib.new" "$lib"
+  rm -rf "$lib.old"
+}
+
 legacy_off() {   # выключить и остановить службу; что выключено — записать в $LEG
     local unit="$1"
     systemctl is-enabled -q "$unit" 2>/dev/null && { systemctl disable "$unit" || true; echo "$(date '+%F %T') $unit" >> "$LEG"; }
@@ -164,6 +187,7 @@ install_steps() {
     # ---- программы -------------------------------------------------------------
     say "программы: mihomo и vpnbox"
     install_mihomo
+    install_package
     install -m755 "$SRC/bin/vpnbox"           /usr/local/bin/vpnbox
     install -m755 "$SRC/bin/vpnbox-killswitch" /usr/local/bin/vpnbox-killswitch
     install -m755 "$SRC/bin/vpnbox-diag"      /usr/local/bin/vpnbox-diag
@@ -215,6 +239,8 @@ install_steps() {
 
     # ---- конфиг mihomo из подписок ---------------------------------------------
     /usr/local/bin/vpnbox gen
+    # новый mihomo должен принять конфиг до перезапуска: иначе работающий VPN сменился бы неработающим
+    /usr/local/bin/mihomo -t -d /etc/mihomo >/dev/null || die "mihomo не принимает конфиг /etc/mihomo/config.yaml — службы не перезапущены"
     systemctl daemon-reload
 
     # ---- старые службы файрвола и VPN ------------------------------------------
@@ -246,12 +272,18 @@ install_steps() {
     # ВНИМАНИЕ: удаляются проводные профили, кроме своих (vpnbox-*), чтобы стандартный
     # «Wired connection 1» (DHCP-клиент) не спорил с vpnbox-lan (раздаёт 192.168.239.1).
     # Профили, созданные вручную, тоже удаляются — ставьте на отдельный Pi.
-    say "порт eth0 переходит в режим раздачи — SSH-сессия через кабель может оборваться, установка продолжится сама"
     nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-3-ethernet" && $1 !~ /^vpnbox-/{print $1}' | \
         while read -r c; do [ -n "$c" ] && nmcli con delete id "$c" || true; done
     nmcli general reload conf || true
     nmcli con reload || true
-    timeout 60 nmcli con up id vpnbox-lan ifname eth0 || true
+    # Повторная установка (обновление): порт уже под vpn-box — оставить как есть, иначе Pi, который
+    # берёт интернет по кабелю от роутера, потерял бы его, а компьютер по кабелю — связь с Pi.
+    eth="$(nmcli -g GENERAL.CONNECTION dev show eth0 2>/dev/null || true)"
+    case "$eth" in
+      vpnbox-*) say "порт eth0 остаётся как есть ($eth)" ;;
+      *) say "порт eth0 переходит в режим раздачи — SSH-сессия через кабель может оборваться, установка продолжится сама"
+         timeout 60 nmcli con up id vpnbox-lan ifname eth0 || true ;;
+    esac
 
     # ---- запуск ----------------------------------------------------------------
     # движки «Без VPN» перезапускаются, только если режим включён (тогда службы запущены)
@@ -263,12 +295,11 @@ install_steps() {
 
 finish() {   # итог — на экран; пароль Wi-Fi в журнал не попадает
   local v="$1" ssid="" psk=""
-  if [ -t 3 ]; then
-    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s /etc/vpnbox/settings.json ] && break; sleep 1; done
-    ssid="$(python3 -c 'import json; print(json.load(open("/etc/vpnbox/settings.json")).get("ap_ssid") or "")' 2>/dev/null || true)"
-    psk="$(python3 -c 'import json; print(json.load(open("/etc/vpnbox/settings.json")).get("ap_psk") or "")' 2>/dev/null || true)"
-  fi
   say "готово: vpn-box $v"
+  [ -t 3 ] || return 0                  # подсказки — только человеку у терминала (не панели и не cloud-init)
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s /etc/vpnbox/settings.json ] && break; sleep 1; done
+  ssid="$(python3 -c 'import json; print(json.load(open("/etc/vpnbox/settings.json")).get("ap_ssid") or "")' 2>/dev/null || true)"
+  psk="$(python3 -c 'import json; print(json.load(open("/etc/vpnbox/settings.json")).get("ap_psk") or "")' 2>/dev/null || true)"
   say "панель: http://control.vpn — с устройства, подключённого к Pi кабелем (http://192.168.239.1) или к его Wi-Fi (http://192.168.240.1)"
   if [ -n "$psk" ]; then
     say "Wi-Fi-сеть Pi (когда он её раздаёт): «${ssid:-VPN-box}», пароль $psk — поменять можно в панели, раздел «Дополнительно»"
@@ -282,7 +313,7 @@ main() {
   exec 3>&1
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version)  VERSION="${2:-}"; [ -n "$VERSION" ] || die "после --version нужна версия, например v1.1.0"; shift 2 ;;
+      --version)  VERSION="${2:-}"; [ -n "$VERSION" ] || die "после --version нужна версия, например v1.2.0"; shift 2 ;;
       --from-dir) FROM_DIR="${2:-}"; [ -d "$FROM_DIR" ] || die "нет папки «${2:-}»"; shift 2 ;;
       -h|--help)  usage >&3; exit 0 ;;
       *)          die "неизвестный параметр: $1 (справка: --help)" ;;
@@ -298,13 +329,21 @@ main() {
   else
     fetch_source                              # «curl | bash» или --version: скачать и перезапуститься
   fi
-  [ -f "$SRC/bin/vpnbox" ] || die "в $SRC нет bin/vpnbox"
+  { [ -f "$SRC/bin/vpnbox" ] && [ -f "$SRC/vpnbox/__init__.py" ]; } || die "в $SRC нет bin/vpnbox или пакета vpnbox"
   command -v nmcli >/dev/null 2>&1     || die "нужен NetworkManager (nmcli) — он есть в Raspberry Pi OS"
   command -v systemctl >/dev/null 2>&1 || die "нужен systemd"
   command -v openssl >/dev/null 2>&1   || die "нужен openssl"
   python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null \
     || die "нужен python3 версии 3.8 или новее"
-  v="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$SRC/bin/vpnbox" | head -n 1)"
+  v="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$SRC/vpnbox/__init__.py" | head -n 1)"
+  # исходники проверяются до того, как что-то изменится: повреждённая версия не заменит рабочую.
+  # Загрузка vpnbox.cli подтягивает все модули пакета — так находятся и ошибки синтаксиса, и потерянные файлы.
+  PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import vpnbox.cli' "$SRC" \
+    || die "программа vpnbox не загружается — исходники повреждены"
+  python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$SRC/bin/vpnbox" \
+    || die "bin/vpnbox не проходит проверку синтаксиса — исходники повреждены"
+  sh -n "$SRC/bin/vpnbox-killswitch" && sh -n "$SRC/bin/vpnbox-diag" \
+    || die "bin/vpnbox-killswitch или bin/vpnbox-diag не проходит проверку синтаксиса — исходники повреждены"
 
   say "установка vpn-box ${v:-?} (подробный журнал: $LOG)"
   ( umask 077; : >>"$LOG" ); chmod 600 "$LOG"   # журнал только для root
