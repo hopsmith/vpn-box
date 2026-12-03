@@ -1,0 +1,16 @@
+[Unit]
+Description=mihomo VPN client (vpnbox)
+After=network.target NetworkManager.service vpnbox-killswitch.service
+Wants=vpnbox-killswitch.service
+# аварийное отключение VPN: создать файл vpnbox-disable на boot-разделе карты
+ConditionPathExists=!/boot/firmware/vpnbox-disable
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mihomo -d /etc/mihomo
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

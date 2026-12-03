@@ -1,0 +1,28 @@
+# --- secrets & device-specific state (never publish) ---
+LOCAL-NOTES.md
+/etc/vpnbox/secret
+secret
+subs.json
+settings.json
+servers.json
+*.local
+
+# --- generated at runtime on the Pi (not source) ---
+# mihomo config is built by `vpnbox gen`; providers are downloaded from subscriptions
+config.yaml
+providers/
+# access-point profile is created at runtime by the panel (ap_sync)
+vpnbox-ap.nmconnection
+# migration artifacts the installer creates on the box
+disabled-legacy.txt
+nftables.conf.legacy
+
+# --- third-party binary (download separately, see vendor/README.md) ---
+/vendor/mihomo
+/vendor/ui/
+
+# --- misc ---
+__pycache__/
+*.pyc
+*.tgz
+.DS_Store

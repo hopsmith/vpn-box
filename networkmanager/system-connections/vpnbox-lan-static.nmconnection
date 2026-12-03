@@ -1,0 +1,15 @@
+[connection]
+id=vpnbox-lan-static
+type=ethernet
+interface-name=eth0
+autoconnect=true
+autoconnect-priority=50
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=192.168.239.1/24
+
+[ipv6]
+method=disabled

@@ -1,0 +1,25 @@
+#cloud-config
+# user-data для cloud-init: первая загрузка Raspberry Pi OS сразу с vpn-box.
+# Скопируйте репозиторий на boot-раздел карты в папку vpnbox (на Pi — /boot/firmware/vpnbox):
+# команда в runcmd запустит install.sh при первой загрузке. Вставьте свой публичный SSH-ключ.
+manage_resolv_conf: false
+manage_etc_hosts: localhost
+hostname: vpnbox
+timezone: Europe/Moscow
+keyboard:
+  model: pc105
+  layout: "us"
+rpi:
+  interfaces:
+    serial: true
+users:
+  - name: pi
+    groups: [users, adm, sudo, netdev, video, plugdev]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA...REPLACE-WITH-YOUR-PUBLIC-KEY... you@example.com
+ssh_pwauth: false
+runcmd:
+  - [bash, /boot/firmware/vpnbox/install.sh]

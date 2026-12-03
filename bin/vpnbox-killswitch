@@ -1,0 +1,25 @@
+#!/bin/sh
+# Сетевая основа vpnbox; запускается при загрузке раньше NetworkManager и mihomo.
+LANS="192.168.239.0/24 192.168.240.0/24 192.168.241.0/24"   # кабель, точка доступа, USB-переходник
+
+# Постоянный адрес Pi для имени control: отдельный dummy-интерфейс, NetworkManager его не трогает
+# (unmanaged в conf.d/vpnbox.conf). Доступен из любой раздаваемой сети через шлюз — сам Pi.
+ip addr del 10.255.255.1/32 dev lo 2>/dev/null
+ip link add vpnbox0 type dummy 2>/dev/null
+if ip link show vpnbox0 >/dev/null 2>&1; then CTL=vpnbox0; ip link set vpnbox0 up; else CTL=lo; fi
+ip addr replace 10.255.255.1/32 dev "$CTL"
+
+# Доступ к Pi и между сетями раздачи: адресованное в них маршрутизируется по main раньше правил
+# mihomo (~9000) — SSH, страница управления и DHCP не зависят от поведения туннеля.
+while ip rule del pref 100 2>/dev/null; do :; done
+for net in $LANS 255.255.255.255/32; do ip rule add pref 100 to "$net" lookup main; done
+
+# Kill switch: всё транзитное (не от самого Pi), что не забрал туннель mihomo, — unreachable.
+# По входящему интерфейсу, а не по подсети: не зависит от того, совпала ли подсеть с сетью роутера,
+# не мешает собственному трафику Pi и не ломает проверку обратного пути (rp_filter) для ответов из туннеля.
+for v in -4 -6; do
+  while ip $v rule del pref 31990 2>/dev/null; do :; done
+  while ip $v rule del pref 32000 2>/dev/null; do :; done
+  ip $v rule add pref 32000 not iif lo unreachable
+done
+exit 0

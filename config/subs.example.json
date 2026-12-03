@@ -1,0 +1,12 @@
+[
+  {
+    "id": "s1provider",
+    "name": "Provider1",
+    "url": "https://sub.example.com/connection/subs/REPLACE-WITH-YOUR-SUBSCRIPTION-TOKEN"
+  },
+  {
+    "id": "s2provider",
+    "name": "Provider2",
+    "url": "https://sub2.example.com/sub/REPLACE-WITH-YOUR-SUBSCRIPTION-TOKEN/"
+  }
+]

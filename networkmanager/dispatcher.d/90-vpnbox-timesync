@@ -1,0 +1,7 @@
+#!/bin/sh
+# vpnbox: сверить часы, как только у Pi появилась сеть. NetworkManager не сообщает об этом
+# systemd-timesyncd, и после работы без сети тот ждёт до 34 минут (у Pi нет батарейки часов).
+case "$2" in
+  up|dhcp4-change|connectivity-change) systemctl restart systemd-timesyncd ;;
+esac
+exit 0

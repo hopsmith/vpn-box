@@ -1,0 +1,29 @@
+#!/bin/sh
+# Диагностика на boot-раздел карты (читается на любом компьютере). Ссылки и пароли маскируются.
+OUT=/boot/firmware/vpnbox-diag.txt
+mask() { sed -E 's#https?://[^ "]+#<url>#g; s/(psk|password|secret|uuid)([^,}]*)/\1=***/Ig'; }
+{
+  date; uname -a; grep PRETTY /etc/os-release 2>/dev/null; echo
+  for u in vpnbox-killswitch mihomo vpnbox-web vpnbox-netd ssh NetworkManager cloud-final; do
+    echo "== $u: $(systemctl is-active $u 2>&1) / $(systemctl is-enabled $u 2>&1)"
+  done
+  echo; echo "== packages"; dpkg-query -W -f '${Package} ${Version}\n' network-manager dnsmasq-base iw usbmuxd nftables openssh-server python3 cloud-init 2>&1
+  echo; echo "== ip addr"; ip -br addr
+  echo; echo "== ip rule"; ip rule; echo "== ip -6 rule"; ip -6 rule
+  echo; echo "== routes main"; ip route; echo "== table 2022"; ip route show table 2022 2>&1 | head
+  echo "== ip_forward $(cat /proc/sys/net/ipv4/ip_forward)"
+  echo; echo "== отключённые старые настройки"; cat /etc/vpnbox/disabled-legacy.txt 2>/dev/null
+  echo "enabled: $(systemctl list-unit-files --state=enabled --no-legend 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+  grep -rlE 'awg|wg-quick|nft ' /etc/rc.local /etc/NetworkManager/dispatcher.d /etc/cron.d /etc/crontab /var/spool/cron 2>/dev/null
+  echo; echo "== nmcli"; nmcli -f NAME,TYPE,DEVICE,STATE con show; nmcli dev
+  echo; echo "== dnsmasq processes"; pgrep -a dnsmasq
+  echo; echo "== listening"; ss -lntup 2>&1 | head -40
+  echo; echo "== nft"; nft list tables 2>&1; nft list ruleset 2>/dev/null | head -150
+  echo; echo "== mihomo log"; journalctl -u mihomo -b --no-pager -n 50 2>&1 | mask
+  echo; echo "== netd/web log"; journalctl -u vpnbox-netd -u vpnbox-web -b --no-pager -n 30 2>&1 | mask
+  echo; echo "== NetworkManager log"; journalctl -u NetworkManager -b --no-pager -n 60 2>&1 | mask
+  echo; echo "== install log (tail)"; tail -n 80 /var/log/vpnbox-install.log 2>&1 | mask
+  echo; echo "== cloud-init"; cloud-init status --long 2>&1 | head -20
+  grep -iE 'error|fail|warn' /var/log/cloud-init-output.log 2>/dev/null | tail -20 | mask
+} > $OUT 2>&1
+sync

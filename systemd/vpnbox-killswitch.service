@@ -1,0 +1,14 @@
+[Unit]
+Description=vpnbox network base: control address, LAN access rules, kill switch
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/local/bin/vpnbox-killswitch
+
+[Install]
+WantedBy=multi-user.target

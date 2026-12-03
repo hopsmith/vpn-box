@@ -1,0 +1,6 @@
+[Unit]
+Description=vpnbox diagnostics to boot partition
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/bin/vpnbox-diag

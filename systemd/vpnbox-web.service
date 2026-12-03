@@ -1,0 +1,11 @@
+[Unit]
+Description=vpnbox web panel (subscriptions, Wi-Fi)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/vpnbox web
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

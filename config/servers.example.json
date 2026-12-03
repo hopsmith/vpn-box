@@ -1,0 +1,44 @@
+[
+  {
+    "id": "s1reality",
+    "name": "Мой VPS (VLESS-Reality)",
+    "type": "vless-reality",
+    "server": "203.0.113.10",
+    "port": 443,
+    "uuid": "00000000-0000-0000-0000-000000000000",
+    "pbk": "REPLACE_WITH_REALITY_PUBLIC_KEY",
+    "sid": "REPLACE_WITH_SHORT_ID",
+    "sni": "www.example.com",
+    "flow": "xtls-rprx-vision",
+    "fp": "chrome"
+  },
+  {
+    "id": "s2ss",
+    "name": "Мой VPS (Shadowsocks-2022)",
+    "type": "ss2022",
+    "server": "203.0.113.20",
+    "port": 8388,
+    "cipher": "2022-blake3-aes-256-gcm",
+    "password": "REPLACE_WITH_BASE64_32B_PASSWORD"
+  },
+  {
+    "_comment": "AmneziaWG — прямой вход (без dialer-proxy): появляется в меню «Через что подключаемся», а не в выходе.",
+    "id": "s3awg",
+    "name": "AmneziaWG",
+    "type": "awg",
+    "server": "203.0.113.30",
+    "port": 51820,
+    "private_key": "REPLACE_WITH_BASE64_WG_PRIVATE_KEY",
+    "peer_public_key": "REPLACE_WITH_BASE64_WG_SERVER_PUBLIC_KEY",
+    "address": "10.8.1.2/32",
+    "psk": "OPTIONAL_BASE64_PRESHARED_KEY",
+    "mtu": 1280,
+    "dns": ["1.1.1.1"],
+    "keepalive": 25,
+    "awg": {
+      "jc": 4, "jmin": 40, "jmax": 80,
+      "s1": 0, "s2": 0,
+      "h1": "1234567890", "h2": "1234567891", "h3": "1234567892", "h4": "1234567893"
+    }
+  }
+]
