@@ -2,5 +2,10 @@
   "wifi_mode": "auto",
   "ap_ssid": "VPN-box",
   "ap_psk": "CHANGE-ME-8-to-63-ascii-chars",
-  "ap_band": "bg"
+  "ap_band": "bg",
+  "entry_dpi": false,
+  "dpi_engine": "byedpi",
+  "dpi_byedpi": "",
+  "dpi_zapret2": "",
+  "dpi_domains": "www.youtube.com i.ytimg.com discord.com gateway.discord.gg rutracker.org"
 }

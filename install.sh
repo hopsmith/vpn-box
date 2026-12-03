@@ -16,6 +16,14 @@ MIHOMO_VERSION="v1.19.32"
 MIHOMO_SHA256_arm64="9dd862e28b46ff7d775f169cceebc28deccaa0a9e804237d421cd2571e0caba0"
 MIHOMO_SHA256_armv7="f622cbe903ba1a11d30e9071d1c5373929c675b854856ff3e7f977255a25bb66"
 MIHOMO_SHA256_amd64="8451100836c9eda194331c2babfad490b2faf30cebc1a04b0e76fd8ac2d35d10"
+# движки режима «Без VPN» (обход блокировок) и SHA-256 их архивов
+# (github.com/hufrea/byedpi/releases, github.com/bol-van/zapret2/releases)
+BYEDPI_VERSION="v0.17.3"
+BYEDPI_SHA256_aarch64="d5806504e159e8119ede5af1164a609251b0520cd4483a7db611b6d238b9404b"
+BYEDPI_SHA256_armv7l="d231b95fc130a40994ef593ac87498ad8614e003b263e3a453bd62af096abb0c"
+BYEDPI_SHA256_x86_64="98f73c32eacb571ebd88d790f6376ed9e70f02d44c1fe862472ecea75cd7117d"
+ZAPRET2_VERSION="v1.0.8"
+ZAPRET2_SHA256="fbd2c39941eea436dce5df4ab51fd19163f31d6b6b49131195400cc552fe77ff"
 LOG=/var/log/vpnbox-install.log
 VERSION="" FROM_DIR="" SRC="" LOGGING=0
 
@@ -87,6 +95,65 @@ install_mihomo() {   # vendor/mihomo → уже установленный → �
   rm -rf "$tmp"
 }
 
+fetch_verified() {   # $1 — имя архива, $2 — адрес, $3 — SHA-256, $4 — куда; сначала ищем в vendor/
+  if [ -f "$SRC/vendor/$1" ]; then cp "$SRC/vendor/$1" "$4"
+  else curl -fsSL --retry 3 -o "$4" "$2" || { echo "не удалось скачать $2"; return 1; }
+  fi
+  echo "$3  $4" | sha256sum -c - >/dev/null || { echo "контрольная сумма $1 не совпала"; return 1; }
+}
+
+install_dpi() {   # движки режима «Без VPN»: ByeDPI (ciadpi) и zapret2 (nfqws2). Необязательны: без них
+                  # VPN работает как прежде, а в панели вход «Без VPN» помечен «не установлен»
+  local barch zarch var sum name tmp v ok=0
+  case "$(uname -m)" in
+    aarch64|arm64) barch=aarch64; zarch=linux-arm64 ;;
+    armv7l|armv7*) barch=armv7l;  zarch=linux-arm ;;
+    x86_64|amd64)  barch=x86_64;  zarch=linux-x86_64 ;;
+    *) say "обход блокировок: нет проверенных сборок для $(uname -m) — режим «Без VPN» недоступен"; return 0 ;;
+  esac
+  # от имени этого пользователя работают движки; mihomo пропускает его трафик мимо туннеля
+  id -u vpnbox-dpi >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin --comment "vpn-box no-VPN DPI bypass" vpnbox-dpi || return 1
+  install -m644 "$SRC/etc/vpnbox/dpi-resolv.conf" /etc/vpnbox/dpi-resolv.conf
+  tmp="$(mktemp -d)"
+
+  # ByeDPI: ciadpi — SOCKS-прокси для mihomo (нужен обоим движкам)
+  v="${BYEDPI_VERSION#v}"; v="${v#0.}"            # v0.17.3 → 17.3, так названы архивы
+  name="byedpi-$v-$barch.tar.gz"; var="BYEDPI_SHA256_$barch"; sum="${!var}"
+  if [ -x /usr/local/bin/ciadpi ] && [ "$(cat /usr/local/share/vpnbox/byedpi.version 2>/dev/null)" = "$BYEDPI_VERSION" ]; then
+    ok=1
+  elif fetch_verified "$name" "https://github.com/hufrea/byedpi/releases/download/$BYEDPI_VERSION/$name" "$sum" "$tmp/$name" \
+       && tar -xzf "$tmp/$name" -C "$tmp" --no-same-owner "ciadpi-$barch"; then
+    install -m755 "$tmp/ciadpi-$barch" /usr/local/bin/ciadpi
+    mkdir -p /usr/local/share/vpnbox
+    echo "$BYEDPI_VERSION" > /usr/local/share/vpnbox/byedpi.version
+    say "обход блокировок: ByeDPI $BYEDPI_VERSION установлен"
+    ok=1
+  else
+    say "обход блокировок: ByeDPI не установлен (нет интернета?) — режим «Без VPN» недоступен"
+  fi
+
+  # zapret2: nfqws2 и его Lua-библиотеки
+  name="zapret2-$ZAPRET2_VERSION.tar.gz"
+  if [ "$ok" = 1 ] && [ -x /usr/local/bin/nfqws2 ] \
+     && [ "$(cat /usr/local/share/vpnbox/zapret2.version 2>/dev/null)" = "$ZAPRET2_VERSION" ]; then
+    :
+  elif [ "$ok" = 1 ] \
+       && fetch_verified "$name" "https://github.com/bol-van/zapret2/releases/download/$ZAPRET2_VERSION/$name" "$ZAPRET2_SHA256" "$tmp/$name" \
+       && tar -xzf "$tmp/$name" -C "$tmp" --no-same-owner "zapret2-$ZAPRET2_VERSION/binaries/$zarch/nfqws2" \
+            "zapret2-$ZAPRET2_VERSION/lua/zapret-lib.lua" "zapret2-$ZAPRET2_VERSION/lua/zapret-antidpi.lua"; then
+    install -m755 "$tmp/zapret2-$ZAPRET2_VERSION/binaries/$zarch/nfqws2" /usr/local/bin/nfqws2
+    mkdir -p /usr/local/share/vpnbox/zapret2/lua
+    install -m644 "$tmp/zapret2-$ZAPRET2_VERSION"/lua/zapret-*.lua /usr/local/share/vpnbox/zapret2/lua/
+    echo "$ZAPRET2_VERSION" > /usr/local/share/vpnbox/zapret2.version
+    say "обход блокировок: zapret2 $ZAPRET2_VERSION установлен"
+  elif [ "$ok" = 1 ]; then
+    say "обход блокировок: zapret2 не установлен (нет интернета?) — в «Без VPN» доступен только ByeDPI"
+  fi
+  rm -rf "$tmp"
+  return 0
+}
+
 legacy_off() {   # выключить и остановить службу; что выключено — записать в $LEG
     local unit="$1"
     systemctl is-enabled -q "$unit" 2>/dev/null && { systemctl disable "$unit" || true; echo "$(date '+%F %T') $unit" >> "$LEG"; }
@@ -116,6 +183,7 @@ install_steps() {
     install -m644 "$SRC"/systemd/mihomo.service "$SRC"/systemd/vpnbox-web.service \
                   "$SRC"/systemd/vpnbox-killswitch.service "$SRC"/systemd/vpnbox-netd.service \
                   "$SRC"/systemd/vpnbox-diag.service "$SRC"/systemd/vpnbox-diag.timer \
+                  "$SRC"/systemd/vpnbox-dpi.service "$SRC"/systemd/vpnbox-zapret2.service \
                   /etc/systemd/system/
 
     # ---- NetworkManager --------------------------------------------------------
@@ -138,8 +206,12 @@ install_steps() {
     # ---- ядро и пакеты ---------------------------------------------------------
     install -m644 "$SRC/etc/sysctl.d/90-vpnbox.conf" /etc/sysctl.d/90-vpnbox.conf
     sysctl -p /etc/sysctl.d/90-vpnbox.conf
-    command -v iw >/dev/null 2>&1 && dpkg -s usbmuxd >/dev/null 2>&1 || \
-        DEBIAN_FRONTEND=noninteractive timeout 300 sh -c 'apt-get update -q; apt-get install -y -q iw usbmuxd' || true
+    command -v iw >/dev/null 2>&1 && dpkg -s usbmuxd >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 || \
+        DEBIAN_FRONTEND=noninteractive timeout 300 sh -c 'apt-get update -q; apt-get install -y -q iw usbmuxd nftables' || true
+
+    # ---- обход блокировок без VPN (необязательно) ------------------------------
+    say "обход блокировок для режима «Без VPN»: ByeDPI и zapret2"
+    install_dpi || say "обход блокировок не установлен — подробности в журнале"
 
     # ---- конфиг mihomo из подписок ---------------------------------------------
     /usr/local/bin/vpnbox gen
@@ -182,6 +254,8 @@ install_steps() {
     timeout 60 nmcli con up id vpnbox-lan ifname eth0 || true
 
     # ---- запуск ----------------------------------------------------------------
+    # движки «Без VPN» перезапускаются, только если режим включён (тогда службы запущены)
+    systemctl try-restart vpnbox-dpi vpnbox-zapret2 || true
     systemctl restart mihomo vpnbox-web vpnbox-netd
     /usr/local/bin/vpnbox-diag || true
     echo DONE
@@ -208,7 +282,7 @@ main() {
   exec 3>&1
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version)  VERSION="${2:-}"; [ -n "$VERSION" ] || die "после --version нужна версия, например v1.0.0"; shift 2 ;;
+      --version)  VERSION="${2:-}"; [ -n "$VERSION" ] || die "после --version нужна версия, например v1.1.0"; shift 2 ;;
       --from-dir) FROM_DIR="${2:-}"; [ -d "$FROM_DIR" ] || die "нет папки «${2:-}»"; shift 2 ;;
       -h|--help)  usage >&3; exit 0 ;;
       *)          die "неизвестный параметр: $1 (справка: --help)" ;;

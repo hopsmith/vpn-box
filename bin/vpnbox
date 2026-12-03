@@ -6,21 +6,26 @@
   vpnbox web                 — веб-панель на :80 (доступна только из раздаваемых сетей)
   vpnbox netd                — выбор режима Wi-Fi: клиент (выход в интернет) или точка доступа (раздача)
   vpnbox amnezia-fetch КЛЮЧ  — экспериментально: добавить вход AmneziaWG по Premium-ключу Amnezia (vpn://…)
+  vpnbox dpi-test            — проверить сайты через обход блокировок без VPN (режим «Без VPN» должен быть включён)
   vpnbox version             — версия
+Служебные (их запускают службы systemd): dpi-exec ciadpi|nfqws2, dpi-nft on|off.
 """
 import base64
 import html
 import ipaddress
 import json
 import os
+import pwd
 import re
 import secrets
 import select
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -28,7 +33,7 @@ import uuid
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 SUBS = "/etc/vpnbox/subs.json"
 SERVERS = "/etc/vpnbox/servers.json"   # «свои» серверы (одиночные VLESS-Reality VPS, не подписки)
@@ -48,7 +53,10 @@ AP_CHANNEL = {"bg": "6", "a": "36"}          # каналы без радарн�
 SETUP_AP_MAX = 600                           # точка для настройки уступает известной сети раз в 10 мин
 DEFAULT_SETTINGS = {"wifi_mode": "auto", "ap_ssid": "VPN-box", "ap_psk": "", "ap_band": "bg",
                     # явный выбор транспорта: откуда берём интернет и как раздаём (auto/wifi/wire)
-                    "net_in": "auto", "net_out": "auto"}
+                    "net_in": "auto", "net_out": "auto",
+                    # режим «Без VPN» (вход DPI_NAME): движок, стратегии движков ("" — первая из набора), сайты для проверки
+                    "entry_dpi": False, "dpi_engine": "byedpi", "dpi_byedpi": "", "dpi_zapret2": "",
+                    "dpi_domains": "www.youtube.com i.ytimg.com discord.com gateway.discord.gg rutracker.org"}
 NET_CHOICES = ("auto", "wifi", "wire")
 WIFI_MODES = {"auto": "Авто", "client": "Только клиент (выход в интернет)", "ap": "Только точка доступа (раздача)"}
 API = "http://127.0.0.1:9090"  # API mihomo — только для самого Pi
@@ -66,6 +74,67 @@ AUTO_EXCLUDE = "(?i)russia|россия|госуслуги|белые списк
 # и DNS по TCP (если часы ещё не сверены и TLS не проходит). DNS провайдера не используем: в РФ/ОАЭ он
 # может вернуть «заглушку» для заблокированного имени сервера.
 DIRECT_DNS = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://9.9.9.9"]
+
+# --- «Без VPN»: обход блокировок (ТСПУ) движком ByeDPI или zapret2 ---------------------------------
+# Схема: вход DPI_NAME в группе ENTRY — SOCKS5 127.0.0.1:1080, его держит ciadpi (ByeDPI) от имени
+# пользователя vpnbox-dpi. Этот пользователь исключён из туннеля mihomo (tun.exclude-uid), поэтому
+# соединения ciadpi уходят в интернет напрямую, без петли. Движок ByeDPI — сам ciadpi со стратегией;
+# движок zapret2 — ciadpi без стратегии плюс nfqws2: пакеты пользователя vpnbox-dpi попадают в очередь
+# NFQUEUE (таблица nftables inet vpnbox_dpi), nfqws2 тоже работает от его имени (иначе вставленные им
+# пакеты ушли бы в туннель mihomo). Kill switch не меняется: устройства по-прежнему ходят только через mihomo.
+DPI_USER = "vpnbox-dpi"
+DPI_NAME = "Без VPN (обход блокировок)"
+DPI_PORT = 1080
+DPI_QNUM = 200
+DPI_CTMARK = "0x10000000"   # метка соединений движка: ответы сервера тоже идут в очередь nfqws2
+DPI_STATE = "/run/vpnbox-dpi-test.json"   # последняя проверка или подбор стратегии
+CIADPI = "/usr/local/bin/ciadpi"
+NFQWS2 = "/usr/local/bin/nfqws2"
+ZAPRET2 = "/usr/local/share/vpnbox/zapret2"   # lua/ и files/fake/ из архива zapret2
+DPI_ENGINES = {"byedpi": "ByeDPI", "zapret2": "zapret2"}
+# DNS в режиме «Без VPN» — только DoH и напрямую: обычный DNS по пути через провайдера можно подменить,
+# а через сам движок нельзя — ciadpi спрашивает имена у DNS mihomo и ждал бы сам себя
+DPI_DNS = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+# Наборы стратегий для подбора — в этом порядке их и перебирает «Подобрать». ByeDPI: два примера из README
+# ByeDPI (github.com/hufrea/byedpi) и стратегии из списка ByeByeDPI (github.com/romanvht/ByeByeDPI,
+# app/src/main/assets/proxytest_strategies.list), где {sni} — имя сайта для поддельного ClientHello: здесь
+# нейтральный www.iana.org. Стратегии с триггером «-A…,c» не взяты: ciadpi 0.17.3 его не знает и не запускается.
+# zapret2 (github.com/bol-van/zapret2): стратегия из config.default v1.0.8 без строки QUIC (в режиме «Без VPN»
+# QUIC запрещён) и приёмы, которые перебирает его blockcheck2.
+_Z2_HTTP = ("--filter-tcp=80 --filter-l7=http --payload=http_req "
+            "--lua-desync=fake:blob=fake_default_http:tcp_md5 --lua-desync=multisplit:pos=method+2 --new ")
+_Z2_TLS = _Z2_HTTP + "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello "
+DPI_PRESETS = {
+    "byedpi": [
+        ("disorder + tlsrec, с автопереключением", "--disorder 1 --auto=torst --tlsrec 1+s"),
+        ("fake с TTL 8", "--fake -1 --ttl 8"),
+        ("disorder + tlsrec", "-d1 -d3:5:3+s -r1+s -a1"),
+        ("много разрезов по SNI", "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1"),
+        ("oob + tlsrec + split + disorder", "-o1 -r1+s -s1+s -d3+s -a1"),
+        ("disoob + oob + fake md5", "-q1+s -o5+s -s29+s -f-1 -S -a1"),
+        ("split + tlsrec + fake TTL 8", "-d1 -s1+s -r1+s -f-1 -t8 -a1"),
+        ("fake с чужим SNI", "-n www.iana.org -Qr -d1 -f-1 -a1"),
+        ("fake TTL 4 с чужим SNI + tlsrec", "-f-1 -n www.iana.org -Qr -r6 -t4 -a1"),
+        ("disorder, oob, tlsrec, fake TTL 2", "-d1 -s1+s -o2+s -r1+s -e1 -m1 -f-1 -t2 -a1"),
+        ("только fake", "-f-1 -a1"),
+        ("disorder + split", "-d1 -s3+s -a1"),
+    ],
+    "zapret2": [
+        ("по умолчанию zapret2: fake md5 + multidisorder",
+         _Z2_TLS + "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld"),
+        ("multisplit 1", _Z2_TLS + "--lua-desync=multisplit:pos=1"),
+        ("multisplit midsld", _Z2_TLS + "--lua-desync=multisplit:pos=midsld"),
+        ("multidisorder 1,midsld", _Z2_TLS + "--lua-desync=multidisorder:pos=1,midsld"),
+        ("multisplit sniext+1", _Z2_TLS + "--lua-desync=multisplit:pos=sniext+1"),
+        ("fake badsum + multisplit 1", _Z2_TLS + "--lua-desync=fake:blob=fake_default_tls:badsum --lua-desync=multisplit:pos=1"),
+        ("fake md5 + multisplit midsld", _Z2_TLS + "--lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=midsld"),
+        ("fake TTL 4 + multisplit 1", _Z2_TLS + "--lua-desync=fake:blob=fake_default_tls:ip_ttl=4 --lua-desync=multisplit:pos=1"),
+        ("fakedsplit 1, md5", _Z2_TLS + "--lua-desync=fakedsplit:pos=1:tcp_md5"),
+        ("fakeddisorder midsld, md5", _Z2_TLS + "--lua-desync=fakeddisorder:pos=midsld:tcp_md5"),
+        ("hostfakesplit, md5", _Z2_TLS + "--lua-desync=hostfakesplit:tcp_md5"),
+        ("wssize 1:6", _Z2_TLS + "--lua-desync=wssize:wsize=1:scale=6"),
+    ],
+}
 
 
 def secret():
@@ -437,7 +506,7 @@ def build_config(subs):
         # и «подписочный IP» заблокированы. Но AmneziaWG — ПРЯМОЙ вход: он уже в ENTRY.proxies и работает
         # без подписок (сам пробивает DPI) — т.е. Amnezia остаётся рабочим входом/выходом даже без подписок.
         auto["proxies"] = ["REJECT"]
-    return {
+    cfg = {
         "mode": "rule",
         "log-level": "warning",
         "ipv6": False,
@@ -501,6 +570,19 @@ def build_config(subs):
             "MATCH,REJECT",
         ],
     }
+    uid = dpi_uid()
+    if load_settings().get("entry_dpi") and uid is not None:
+        # «Без VPN»: вход через SOCKS движка обхода. Только в ENTRY (select) — ни в AUTO, ни в автовыборе
+        # подписок: там прямой путь всегда «быстрее» и молча увёл бы трафик из VPN. Первым — выбран, даже
+        # если пропал кэш выбора. Выход на свой сервер (dialer-proxy: ENTRY) идёт к серверу напрямую.
+        cfg["proxies"] = list(manual) + [{"name": DPI_NAME, "type": "socks5", "server": "127.0.0.1",
+                                          "port": DPI_PORT, "udp": True}]
+        entry["proxies"] = [DPI_NAME] + entry["proxies"]
+        cfg["tun"]["exclude-uid"] = [uid]          # трафик движков — мимо туннеля, без петли
+        cfg["dns"]["nameserver"] = list(DPI_DNS)
+        # QUIC (HTTP/3) не пускаем: браузеры и приложения сразу переходят на TCP, где работает обход
+        cfg["rules"].insert(cfg["rules"].index("MATCH,PROXY"), "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+    return cfg
 
 
 def gen(restart=False):
@@ -508,6 +590,365 @@ def gen(restart=False):
     write_file(CONFIG, json.dumps(build_config(load_subs()), ensure_ascii=False, indent=2))
     if restart:
         subprocess.run(["systemctl", "restart", "mihomo"], check=False)
+
+
+# --- «Без VPN»: движки обхода блокировок -----------------------------------------------------------
+
+def dpi_uid():
+    try:
+        return pwd.getpwnam(DPI_USER).pw_uid
+    except KeyError:
+        return None
+
+
+def dpi_engine(s=None):
+    e = (s or load_settings()).get("dpi_engine")
+    return e if e in DPI_ENGINES else "byedpi"
+
+
+def dpi_installed(engine):
+    """Всё ли на месте: ciadpi нужен обоим движкам (это SOCKS для mihomo), zapret2 — ещё nfqws2, Lua и nft."""
+    ok = os.access(CIADPI, os.X_OK) and dpi_uid() is not None
+    if engine == "zapret2":
+        ok = (ok and os.access(NFQWS2, os.X_OK) and os.path.isfile(f"{ZAPRET2}/lua/zapret-antidpi.lua")
+              and shutil.which("nft") is not None)
+    return ok
+
+
+def dpi_on(s=None):
+    """Включён ли режим «Без VPN» (вход DPI_NAME): так же решает build_config."""
+    return bool((s or load_settings()).get("entry_dpi")) and dpi_uid() is not None
+
+
+def dpi_z2_funcs():
+    """Приёмы обхода zapret2, которые можно звать в своей стратегии: функции из zapret-antidpi.lua — они только
+    меняют пакеты. Не из zapret-lib.lua (luaexec выполняет Lua-код из параметра code=) и не из zapret-auto.lua
+    (circular, condition и другие вызывают функцию по имени из параметров) — его vpn-box вовсе не загружает."""
+    try:
+        with open(f"{ZAPRET2}/lua/zapret-antidpi.lua", encoding="utf-8") as fh:
+            return set(re.findall(r"^function\s+([A-Za-z_]\w*)\s*\(\s*ctx\s*,\s*desync\s*\)", fh.read(), re.M))
+    except OSError:
+        return set()
+
+
+_BYEDPI_DENY = {"-i", "--ip", "-p", "--port", "-D", "--daemon", "-w", "--pidfile", "-E", "--transparent",
+                "-y", "--cache-dump", "-I", "--conn-ip", "-c", "--max-conn", "-h", "--help", "-v", "--version"}
+_Z2_ALLOW = {"filter-tcp", "filter-udp", "filter-l7", "payload", "lua-desync", "new", "out-range", "in-range",
+             "hostlist-domains", "hostlist-exclude-domains"}
+
+
+def dpi_bad_args(engine, text):
+    """"" — стратегия допустима; иначе что не так. Аргументы уходят движку без оболочки, но всё равно:
+    никаких путей к файлам, своих портов и Lua-кода — nfqws2 стартует от root."""
+    toks = text.split()
+    if not toks:
+        return "стратегия пустая"
+    if len(text) > 2000 or len(toks) > 120:
+        return "слишком длинная стратегия"
+    for t in toks:
+        if not re.fullmatch(r"[A-Za-z0-9+\-=:,._~<]+", t):
+            return f"недопустимые символы в «{t[:40]}» (пути к файлам, кавычки и пробелы внутри нельзя)"
+        if engine == "byedpi":
+            m = re.match(r"(--[a-z-]+|-[A-Za-z])", t)
+            if m and m.group(1) in _BYEDPI_DENY:
+                return f"параметр {m.group(1)} задаёт сама панель"
+        else:
+            m = re.fullmatch(r"--([a-z0-9-]+)(?:=(.*))?", t)
+            if not m or m.group(1) not in _Z2_ALLOW:
+                return f"параметр «{t[:40]}» в стратегии zapret2 не разрешён"
+            if m.group(1) == "lua-desync":
+                fn = (m.group(2) or "").split(":")[0]
+                if fn not in dpi_z2_funcs():
+                    return f"нет такой функции обхода zapret2: «{fn}»"
+    return ""
+
+
+def dpi_strategy(engine, s=None):
+    """Текущая стратегия движка: сохранённая, если она допустима, иначе первая из набора."""
+    cur = ((s or load_settings()).get(f"dpi_{engine}") or "").strip()
+    return cur if cur and not dpi_bad_args(engine, cur) else DPI_PRESETS[engine][0][1]
+
+
+def dpi_strategy_label(engine, args):
+    return next((lb for lb, a in DPI_PRESETS[engine] if a == args), "своя стратегия")
+
+
+def dpi_exec(what):
+    """Запуск движка из службы systemd: аргументы — из настроек, процесс заменяется движком."""
+    s = load_settings()
+    eng = dpi_engine(s)
+    if what == "ciadpi":
+        # адрес и порт — в конце: при повторе параметра действует последний, стратегия их не перебьёт.
+        # -c: по умолчанию ciadpi держит 512 соединений, а через него идёт трафик всех устройств
+        args = [CIADPI] + (dpi_strategy("byedpi", s).split() if eng == "byedpi" else []) \
+            + ["-i", "127.0.0.1", "-p", str(DPI_PORT), "-c", "4096"]
+        # от имени vpnbox-dpi: mihomo пропускает трафик этого пользователя мимо туннеля (tun.exclude-uid)
+        pw = pwd.getpwnam(DPI_USER)
+        os.setgroups([])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        os.execv(CIADPI, args)
+    elif what == "nfqws2":
+        args = ([NFQWS2, f"--qnum={DPI_QNUM}", f"--user={DPI_USER}"]
+                + [f"--lua-init=@{ZAPRET2}/lua/{f}" for f in ("zapret-lib.lua", "zapret-antidpi.lua")]
+                + dpi_strategy("zapret2", s).split())
+        os.execv(NFQWS2, args)   # nfqws2 открывает очередь от root и сам переходит на --user
+    sys.exit("использование: vpnbox dpi-exec ciadpi|nfqws2")
+
+
+def dpi_nft(on):
+    """Очередь NFQUEUE для nfqws2 — правила по образцу docs/readme.md zapret2: первые 12 пакетов соединения
+    в обе стороны, свои пакеты nfqws2 (метка 0x40000000) — мимо очереди и мимо conntrack. Отличие: только
+    соединения пользователя vpnbox-dpi (ответы узнаём по метке соединения), остальной трафик Pi не трогаем."""
+    run(["nft", "delete", "table", "inet", "vpnbox_dpi"])
+    liberal = "/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal"
+    if not on:
+        try:
+            with open(liberal, "w") as f:
+                f.write("0")
+        except OSError:
+            pass
+        return 0
+    uid = dpi_uid()
+    if uid is None:
+        print(f"нет пользователя {DPI_USER} — запустите установщик ещё раз", file=sys.stderr)
+        return 1
+    rules = f"""table inet vpnbox_dpi {{
+  chain post {{
+    type filter hook postrouting priority 101; policy accept;
+    meta skuid {uid} meta mark & 0x40000000 == 0 tcp dport {{ 80, 443 }} ct original packets 1-12 ct mark set ct mark | {DPI_CTMARK} queue num {DPI_QNUM} bypass
+  }}
+  chain pre {{
+    type filter hook prerouting priority -101; policy accept;
+    ct mark & {DPI_CTMARK} != 0 meta mark & 0x40000000 == 0 tcp sport {{ 80, 443 }} ct reply packets 1-12 queue num {DPI_QNUM} bypass
+  }}
+  chain predefrag {{
+    type filter hook output priority -401; policy accept;
+    meta mark & 0x40000000 != 0 notrack
+  }}
+}}
+"""
+    r = subprocess.run(["nft", "-f", "-"], input=rules, capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        print("nft:", (r.stdout + r.stderr).strip(), file=sys.stderr)
+        return 1
+    try:   # обход меняет последовательность сегментов — conntrack не должен считать их «чужими»
+        with open(liberal, "w") as f:
+            f.write("1")
+    except OSError:
+        pass
+    return 0
+
+
+def dpi_units(on, engine="byedpi"):
+    """Службы движков: включаются вместе с режимом «Без VPN» и переживают перезагрузку."""
+    if not on:
+        run(["systemctl", "disable", "--now", "vpnbox-zapret2", "vpnbox-dpi"])
+        return
+    run(["systemctl", "enable", "vpnbox-dpi"])
+    run(["systemctl", "restart", "vpnbox-dpi"])
+    if engine == "zapret2":
+        run(["systemctl", "enable", "vpnbox-zapret2"])
+        run(["systemctl", "restart", "vpnbox-zapret2"])
+    else:
+        run(["systemctl", "disable", "--now", "vpnbox-zapret2"])
+    dpi_wait()
+
+
+def dpi_restart(engine):
+    """Применить новую стратегию: ByeDPI — перезапуск ciadpi, zapret2 — перезапуск nfqws2."""
+    run(["systemctl", "restart", "vpnbox-zapret2" if engine == "zapret2" else "vpnbox-dpi"])
+    dpi_wait()
+
+
+def dpi_active(engine):
+    units = ["vpnbox-dpi"] + (["vpnbox-zapret2"] if engine == "zapret2" else [])
+    return all(run(["systemctl", "is-active", u])[1] == "active" for u in units)
+
+
+def dpi_wait(timeout=8.0):
+    """Ждём, пока ciadpi начнёт принимать соединения (и nfqws2 успеет открыть очередь)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            socket.create_connection(("127.0.0.1", DPI_PORT), timeout=1).close()
+            time.sleep(0.5)
+            return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def dpi_probe(domain, timeout=6.0):
+    """https://домен/ через ciadpi — тем же путём, что трафик устройств: имя передаём ciadpi, он спрашивает
+    DNS mihomo. Сертификат проверяется: заглушка провайдера не сойдёт за успех. Читаем до 64 КБ — так видна
+    и типичная для ТСПУ «заморозка» соединения после первых ~16 КБ. → (успех, пояснение)"""
+    t0 = time.monotonic()
+    got = 0
+    try:
+        sock = socket.create_connection(("127.0.0.1", DPI_PORT), timeout=timeout)
+    except OSError:
+        return False, "движок обхода не отвечает"
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        if sock.recv(2) != b"\x05\x00":
+            return False, "движок обхода не отвечает"
+        name = domain.encode("idna")
+        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", 443))
+        r = sock.recv(262)
+        if len(r) < 2 or r[1] != 0:
+            return False, "не удалось соединиться с сайтом"
+        tls = ssl.create_default_context().wrap_socket(sock, server_hostname=domain)
+        sock = tls
+        tls.sendall((f"GET / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: Mozilla/5.0\r\n"
+                     f"Accept: */*\r\nConnection: close\r\n\r\n").encode())
+        head = b""
+        while got < 65536 and time.monotonic() - t0 < timeout * 2:
+            chunk = tls.recv(16384)
+            if not chunk:
+                break
+            head = head or chunk[:32]
+            got += len(chunk)
+        if not head.startswith(b"HTTP/"):
+            return False, "сайт не ответил"
+        code = head.split(b" ")[1].decode("ascii", "replace") if b" " in head else "?"
+        return True, f"HTTP {code} · {int((time.monotonic() - t0) * 1000)} мс"
+    except ssl.SSLCertVerificationError:
+        return False, "чужой сертификат — подмена или заглушка провайдера (или неверные часы Pi)"
+    except socket.timeout:
+        return False, f"зависло после {got // 1024} КБ" if got else "нет ответа"
+    except ConnectionResetError:
+        return False, "соединение сброшено — похоже на блокировку"
+    except ssl.SSLError:
+        return False, "обрыв на этапе TLS — похоже на блокировку"
+    except OSError as e:
+        return False, f"ошибка: {e.strerror or e}"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def dpi_domains(s=None):
+    raw = (s or load_settings()).get("dpi_domains") or DEFAULT_SETTINGS["dpi_domains"]
+    out = []
+    for d in raw.replace(",", " ").split():
+        d = re.sub(r"^https?://", "", d.strip().lower()).split("/")[0]
+        if re.fullmatch(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}", d) and d not in out:
+            out.append(d)
+    return out[:8]
+
+
+def dpi_probe_all(domains):
+    res = [None] * len(domains)
+
+    def one(i, d):
+        res[i] = (d,) + dpi_probe(d)
+    th = [threading.Thread(target=one, args=(i, d), daemon=True) for i, d in enumerate(domains)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(20)
+    return [r or (domains[i], False, "нет ответа") for i, r in enumerate(res)]
+
+
+_DPI_JOB = threading.Lock()   # одна проверка или подбор за раз
+
+
+def dpi_state():
+    try:
+        with open(DPI_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def dpi_save_state(st):
+    try:
+        write_file(DPI_STATE, json.dumps(st, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def dpi_recover():
+    """При запуске панели: подбор, оборванный её перезапуском, — вернуть прежнюю стратегию и снять «идёт подбор»."""
+    st = dpi_state()
+    if not st.get("running"):
+        return
+    eng = st.get("engine")
+    if eng in DPI_ENGINES and isinstance(st.get("orig"), str):
+        s = load_settings()
+        s[f"dpi_{eng}"] = st["orig"]
+        save_settings(s)
+        if dpi_on(s) and dpi_engine(s) == eng:
+            dpi_restart(eng)
+    st.update(running=False, progress="", time=time.time(),
+              message="Подбор прервался: панель перезапускалась. Прежняя стратегия восстановлена.")
+    dpi_save_state(st)
+
+
+def dpi_test():
+    """Проверка текущей стратегии на сайтах из настроек. → состояние для панели."""
+    s = load_settings()
+    eng = dpi_engine(s)
+    args = dpi_strategy(eng, s)
+    res = dpi_probe_all(dpi_domains(s))
+    st = {"kind": "test", "running": False, "time": time.time(), "engine": eng,
+          "results": [{"label": dpi_strategy_label(eng, args), "args": args, "ok": sum(1 for r in res if r[1]),
+                       "domains": [{"d": d, "ok": ok, "info": info} for d, ok, info in res]}]}
+    dpi_save_state(st)
+    return st
+
+
+def dpi_pick():
+    """Подбор: по очереди каждая стратегия набора на настоящем движке, проверка сайтов, лучшая сохраняется.
+    Пока идёт подбор, интернет в режиме «Без VPN» прерывается при каждом перезапуске движка."""
+    if not _DPI_JOB.acquire(blocking=False):
+        return
+    s = load_settings()
+    eng = dpi_engine(s)
+    key = f"dpi_{eng}"
+    orig = s.get(key, "")
+    domains = dpi_domains(s)
+    presets = DPI_PRESETS[eng]
+    # orig — чтобы вернуть прежнюю стратегию, если панель перезапустят посреди подбора (dpi_recover)
+    st = {"kind": "pick", "running": True, "time": time.time(), "engine": eng, "progress": "", "results": [],
+          "orig": orig}
+    try:
+        for i, (label, args) in enumerate(presets, 1):
+            st["progress"] = f"{i} из {len(presets)}: {label}"
+            dpi_save_state(st)
+            s = load_settings()
+            s[key] = args
+            save_settings(s)
+            dpi_restart(eng)
+            res = dpi_probe_all(domains)
+            st["results"].append({"label": label, "args": args, "ok": sum(1 for r in res if r[1]),
+                                  "domains": [{"d": d, "ok": ok, "info": info} for d, ok, info in res]})
+            if st["results"][-1]["ok"] == len(domains):
+                break   # открылись все сайты — дальше искать незачем, стратегии идут от лучших
+        best = max(st["results"], key=lambda r: r["ok"])   # при равенстве — более ранняя
+        s = load_settings()
+        if best["ok"] == 0:
+            s[key] = orig
+            st["message"] = ("Ни одна стратегия не открыла сайты из списка. Попробуйте другой движок; если не "
+                             "помогает и он, сайты, вероятно, заблокированы по IP — тогда нужен VPN.")
+        else:
+            s[key] = best["args"]
+            st["message"] = f"Выбрана стратегия «{best['label']}»: открылось {best['ok']} из {len(domains)} сайтов."
+        save_settings(s)
+        dpi_restart(eng)
+    except Exception as e:  # noqa: BLE001
+        st["message"] = f"Подбор прервался: {e}"
+        s = load_settings()
+        s[key] = orig
+        save_settings(s)
+        dpi_restart(eng)
+    finally:
+        st.update(running=False, progress="", time=time.time())
+        dpi_save_state(st)
+        _DPI_JOB.release()
 
 
 def run(cmd, timeout=40):
@@ -854,7 +1295,7 @@ def netd():
 # ---------------------------------------------------------------- web
 
 CSS = """
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#6b7280;--acc:#2563eb;--bad:#dc2626;--ok:#16a34a;--bd:#e5e7eb}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#6b7280;--acc:#2563eb;--bad:#dc2626;--ok:#16a34a;--warn:#c2410c;--bd:#e5e7eb}
 @media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1b1e25;--fg:#e8eaee;--mut:#9aa1ad;--bd:#2c313a;--acc:#5b8cff}}
 *{box-sizing:border-box}body{margin:0;font:15px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg)}
 main{max-width:760px;margin:0 auto;padding:20px 16px 60px}h1{font-size:22px;margin:4px 0 16px}
@@ -865,7 +1306,7 @@ nav{margin:-8px 0 14px}nav a{color:var(--acc);text-decoration:none}
 input,select,textarea{font:inherit;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;background:transparent;color:inherit;min-width:0}
 button,.btn{font:inherit;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:transparent;color:inherit;cursor:pointer;text-decoration:none}
 .pri{background:var(--acc);border-color:var(--acc);color:#fff}.del{color:var(--bad)}
-.ok{color:var(--ok)}.bad{color:var(--bad)}form.inline{display:inline}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}form.inline{display:inline}
 .msg{padding:10px 12px;border-radius:8px;border:1px solid var(--bd);margin-bottom:16px;white-space:pre-wrap}
 details.inline{display:inline-block}summary{cursor:pointer}summary.btn{list-style:none;display:inline-block}
 summary::-webkit-details-marker{display:none}details[open]>summary.btn{display:none}
@@ -875,12 +1316,13 @@ details.list>summary .arrow::before{content:"▸ показать серверы
 """
 
 
-def page(body, msg=""):
+def page(body, msg="", refresh=False):
     m = f'<div class="msg">{html.escape(msg)}</div>' if msg else ""
+    r = "<meta http-equiv=refresh content='3;url=/#dpi'>" if refresh else ""
     return (f"<!doctype html><html lang=ru><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1'>{r}"
             f"<title>VPN-box</title><style>{CSS}</style></head><body><main>"
-            f"<h1>VPN-box</h1><nav class=mut><a href=#route>Маршрут</a> · <a href=#subs>Подписки</a> · "
+            f"<h1>VPN-box</h1><nav class=mut><a href=#route>Маршрут</a> · <a href=#dpi>Без VPN</a> · <a href=#subs>Подписки</a> · "
             f"<a href=#own>Свои серверы</a> · <a href=#wifi>Wi-Fi</a> · <a href=#transport>Кабель/Wi-Fi</a></nav>"
             f"{m}{body}<p class=mut>vpn-box {VERSION}</p></main></body></html>")
 
@@ -940,15 +1382,44 @@ def status_html():
     alive = sum(1 for ps in prov.values() for x in ps if x.get("alive") and last_delay(x))
     checked = any(x.get("history") for ps in prov.values() for x in ps)
     now = sel.get("now", "")
-    working = active and not now.endswith("REJECT") and not (checked and alive == 0)
-    if not active:
-        vpn = '<b class="bad">● нет — VPN остановлен, интернет заблокирован</b>'
-    elif not working:
-        vpn = '<b class="bad">● нет — ни один сервер не отвечает, интернет заблокирован</b>'
+    st = load_settings()
+    # «Без VPN» — только когда вход действительно он (mihomo молчит — считаем, что он: режим включён)
+    dpi = dpi_on(st) and entry.get("now", DPI_NAME) == DPI_NAME
+    eng = dpi_engine(st)
+    if dpi:
+        # «Без VPN»: работоспособность — это mihomo плюс движок обхода; подписки тут ни при чём
+        eng_ok = dpi_active(eng)
+        working = active and eng_ok and not now.endswith("REJECT")
+        if not active:
+            vpn = '<b class="bad">● нет — mihomo остановлен, интернет заблокирован</b>'
+        elif not eng_ok:
+            vpn = '<b class="bad">● нет — движок обхода не запущен, интернет заблокирован</b>'
+        elif now == "ENTRY":
+            vpn = (f'<b class="warn">● без VPN — обход блокировок ({DPI_ENGINES[eng]})</b>'
+                   '<div class=mut>сайты видят ваш настоящий IP, провайдер — какие сайты вы открываете</div>')
+        else:
+            vpn = (f'<b class="ok">● через свой сервер {html.escape(now)}</b>'
+                   '<div class=mut>к серверу — напрямую, с обходом блокировок</div>')
+        path = (f'вы → напрямую, обход блокировок ({DPI_ENGINES[eng]}) → '
+                + ("интернет" if now == "ENTRY" else f"{html.escape(now)} → интернет"))
     else:
-        vpn = '<b class="ok">● работает</b>'
-    exit_sel = "выход там же" if now == "ENTRY" else (html.escape(now) if now else "—")
-    path = f'вы → {entry_label(entry, auto)} → {exit_sel} → интернет'
+        # автовыбор без единого сервера (подписок нет или они не загрузились) — mihomo подставляет REJECT
+        en_now = entry.get("now", "")
+        grp = (auto if en_now == "AUTO" else (api("GET", "/proxies/" + urllib.parse.quote(en_now)) or {})
+               if en_now.startswith("Авто · ") else {})
+        empty = grp.get("now") == "REJECT"
+        working = active and not now.endswith("REJECT") and not empty and not (checked and alive == 0)
+        if not active:
+            vpn = '<b class="bad">● нет — VPN остановлен, интернет заблокирован</b>'
+        elif empty:
+            vpn = ('<b class="bad">● нет — нет серверов: подписка не добавлена или не загрузилась, '
+                   'интернет заблокирован</b>')
+        elif not working:
+            vpn = '<b class="bad">● нет — ни один сервер не отвечает, интернет заблокирован</b>'
+        else:
+            vpn = '<b class="ok">● работает</b>'
+        exit_sel = "выход там же" if now == "ENTRY" else (html.escape(now) if now else "—")
+        path = f'вы → {entry_label(entry, auto)} → {exit_sel} → интернет'
     ex = exit_info() if working else {}
     exit_txt = (f'{html.escape(ex["text"])} <span class=mut>· {html.escape(ex["ip"])}</span>' if ex else '<span class=mut>не удалось определить</span>')
     act = nm_active()
@@ -964,7 +1435,7 @@ def status_html():
         pi_net = "от USB-модема / переходника (" + html.escape(", ".join(up)) + ")"
     else:
         pi_net = '<b class="bad">нет — выберите сеть Wi-Fi ниже</b>'
-    rows = [("Интернет через VPN", vpn), ("Сайты видят вас из", exit_txt),
+    rows = [("Интернет" if dpi else "Интернет через VPN", vpn), ("Сайты видят вас из", exit_txt),
             ("Маршрут <a class=mut href=#route>изменить</a>", path),
             ("Pi получает интернет", pi_net)]
     if names.get("wlan0") == AP:
@@ -1074,6 +1545,12 @@ def route_html():
     if awg:
         entry_opts += ('<optgroup label="Свои серверы — прямой вход">'
                        + "".join(_opt(s["name"], s["name"] + own_tag(s), enow) for s in awg) + '</optgroup>')
+    eng = dpi_engine()
+    dpi_ok = dpi_installed(eng)
+    entry_opts += ('<optgroup label="Без VPN">'
+                   + _opt(DPI_NAME, f"Без VPN — обход блокировок ({DPI_ENGINES[eng]})" + ("" if dpi_ok else " — не установлен"),
+                          enow, disabled=not dpi_ok and enow != DPI_NAME)
+                   + '</optgroup>')
 
     # 2. ВЫХОД: «там же, где вход» (= группа ENTRY) или свой сервер-выход
     exit_opts = _opt("ENTRY", "Там же, где вход — без отдельного сервера", now)
@@ -1087,6 +1564,10 @@ def route_html():
         "p=document.getElementById('rprev');if(!ex||!en)return;"
         "function t(s){var o=s.options[s.selectedIndex];return o?o.text.replace(/ · .*$/,''):'';}"
         "function upd(){var nt=t(en);"
+        f"if(en.value=={json.dumps(DPI_NAME)}){{p.textContent=ex.value=='ENTRY'?"
+        "'Вы → напрямую, с обходом блокировок → интернет. VPN не используется: сайты видят ваш настоящий IP, "
+        "провайдер — какие сайты вы открываете.':'Вы → '+t(ex)+' (к нему — напрямую, с обходом блокировок) → "
+        "интернет. Сайты видят только '+t(ex)+'.';return;}"
         "if(ex.value=='ENTRY')p.textContent='Вы → '+nt+' → интернет. Сайты видят IP узла входа.';"
         "else p.textContent='Вы → '+nt+' → '+t(ex)+' → интернет. Сайты видят только '+t(ex)+"
         "'; провайдер — только '+nt+'.';}"
@@ -1110,6 +1591,84 @@ def route_html():
         '<span class=mut>замер узлов подписок и своих серверов по всей цепочке</span></form>'
         f'{script}</div>'
     )
+
+
+def dpi_html():
+    """Режим «Без VPN»: движок, стратегия, проверка сайтов и подбор стратегии. Включается в «Маршруте»."""
+    s = load_settings()
+    eng = dpi_engine(s)
+    on = dpi_on(s)
+    st = dpi_state()
+    running = bool(st.get("running"))
+    inst = {e: dpi_installed(e) for e in DPI_ENGINES}
+    if on:
+        now = (f'<b class="ok">● включён</b> — {DPI_ENGINES[eng]}' if dpi_active(eng)
+               else '<b class="bad">● включён, но движок не запущен — интернет заблокирован</b>')
+    else:
+        now = '<span class=mut>выключен — включается в «Маршрут» → «Через что подключаемся» → «Без VPN»</span>'
+    warn = ("" if any(inst.values()) else
+            "<div class='row bad'>Движки не установлены — запустите установщик ещё раз (Pi нужен интернет).</div>")
+    eng_opts = "".join(_opt(e, nm + ("" if inst[e] else " (не установлен)"), eng) for e, nm in DPI_ENGINES.items())
+
+    def strat(e):
+        cur = dpi_strategy(e, s)
+        idx = next((str(i) for i, (_, a) in enumerate(DPI_PRESETS[e]) if a == cur), "custom")
+        opts = "".join(_opt(str(i), f"{i + 1}. {lb}", idx) for i, (lb, _) in enumerate(DPI_PRESETS[e]))
+        opts += _opt("custom", "своя стратегия (ниже)", idx)
+        val = html.escape(cur if idx == "custom" else "")
+        return (f'<div class=row data-eng={e}><span class=grow>Стратегия</span><select name=preset_{e}>{opts}</select></div>'
+                f'<div class=row data-eng={e}><input class=grow name=custom_{e} value="{val}" '
+                f'placeholder="своя стратегия — параметры {DPI_ENGINES[e]}, как в командной строке"></div>')
+
+    res = ""
+    if running:
+        res = f'<div class=hint>Идёт подбор: {html.escape(st.get("progress") or "начинаю")}. Страница обновляется сама.</div>'
+    elif st.get("results") or st.get("message"):
+        when = time.strftime("%H:%M", time.localtime(st.get("time") or 0))
+        if st.get("kind") == "pick":
+            res = f"<h3>Подбор стратегии ({html.escape(DPI_ENGINES.get(st.get('engine'), ''))}, {when})</h3>"
+            res += "".join(f"<div class=row><span class=grow>{html.escape(r['label'])}</span>"
+                           f"<span class={'ok' if r['ok'] else 'bad'}>открылось {r['ok']} из {len(r['domains'])}</span></div>"
+                           for r in st.get("results") or [])
+            if st.get("message"):
+                res += f"<div class=hint>{html.escape(st['message'])}</div>"
+        elif st.get("results"):
+            r = st["results"][0]
+            res = f"<h3>Проверка в {when}: «{html.escape(r['label'])}»</h3>"
+            res += "".join(f"<div class=row><span class=grow>{html.escape(d['d'])}</span>"
+                           f"<span class={'ok' if d['ok'] else 'bad'}>{'● ' if d['ok'] else '✕ '}{html.escape(d['info'])}</span></div>"
+                           for d in r["domains"])
+    dis = "" if on and not running else " disabled"
+    return f"""<div class=card id=dpi><h2>Без VPN: обход блокировок</h2>
+<div class=mut>Трафик идёт к сайтам напрямую, без VPN-сервера, а движок обхода меняет первые пакеты соединения так,
+чтобы оборудование провайдера (ТСПУ) не распознало заблокированный сайт. Помогает с сайтами, которые блокируют «по
+содержимому» соединения, — например, YouTube и Discord. Не поможет, если сайт сам не пускает пользователей из России,
+если заблокирован его IP-адрес или провайдер включил «белые списки»: тогда нужен VPN. Сайты видят ваш настоящий IP,
+провайдер видит, какие сайты вы открываете.</div>
+<div class=row><span class=grow>Режим «Без VPN»</span><span>{now}</span></div>{warn}
+<form method=post action=/dpi/save>
+<div class=row><span class=grow>Движок<div class=mut>ByeDPI — лёгкий прокси; zapret2 — подмена пакетов в ядре, больше приёмов</div></span>
+<select name=engine id=dpieng>{eng_opts}</select></div>
+{strat("byedpi")}{strat("zapret2")}
+<div class=row><span class=grow>Сайты для проверки<div class=mut>через пробел, до 8</div></span>
+<input name=domains value="{html.escape(" ".join(dpi_domains(s)))}" style="flex:2"></div>
+<div class=row><button class=pri>Сохранить</button></div></form>
+<div class=row><form class=inline method=post action=/dpi/test><button{dis}>Проверить сайты</button></form>
+<form class=inline method=post action=/dpi/pick><button{dis}>Подобрать стратегию</button></form>
+<span class=mut>Подбор перебирает стратегии движка на настоящем подключении (1–3 минуты); всё это время
+интернет «Без VPN» прерывается.</span></div>
+{res}
+<script>(function(){{var e=document.getElementById('dpieng');function u(){{document.querySelectorAll('[data-eng]').forEach(
+function(r){{r.style.display=r.getAttribute('data-eng')==e.value?'':'none';}});}}e.onchange=u;u();}})();</script></div>"""
+
+
+def mihomo_wait(timeout=20.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if api("GET", "/version") is not None:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def subs_html():
@@ -1354,8 +1913,9 @@ class H(BaseHTTPRequestHandler):
             return False
 
     def home(self, msg=""):
-        self.send(200, page(status_html() + route_html() + subs_html() + own_html()
-                            + wifi_html(self.on_ap()) + transport_html() + ap_html(), msg))
+        self.send(200, page(status_html() + route_html() + dpi_html() + subs_html() + own_html()
+                            + wifi_html(self.on_ap()) + transport_html() + ap_html(), msg,
+                            refresh=bool(dpi_state().get("running"))))
 
     def do_GET(self):
         if not self.allowed():
@@ -1398,12 +1958,35 @@ class H(BaseHTTPRequestHandler):
             msg = f"Обновлено подписок: {sum(ok)} из {len(ok)}."
         elif self.path == "/route":
             ex, en = f.get("exit", ""), f.get("entry", "")
+            s = load_settings()
+            switch = ""
+            if en and (en == DPI_NAME) != dpi_on(s):
+                # VPN ↔ «Без VPN»: у режимов разный конфиг mihomo (вход, DNS, QUIC) — пересобрать и перезапустить
+                eng = dpi_engine(s)
+                if _DPI_JOB.locked():
+                    switch = "Идёт подбор стратегии «Без VPN» — дождитесь окончания. "
+                    en = ex = ""
+                elif en == DPI_NAME and not dpi_installed(eng):
+                    switch = "Обход блокировок не установлен — запустите установщик ещё раз (Pi нужен интернет). "
+                    en = ex = ""
+                else:
+                    s["entry_dpi"] = en == DPI_NAME
+                    save_settings(s)
+                    if s["entry_dpi"]:
+                        dpi_units(True, eng)   # движок — до mihomo: вход должен сразу работать
+                    gen(restart=True)
+                    mihomo_wait()
+                    if not s["entry_dpi"]:
+                        dpi_units(False)       # движок — после: трафик уже снова идёт через VPN
+                    switch = ("Режим «Без VPN» включён: VPN не используется, сайты видят ваш настоящий IP. "
+                              if s["entry_dpi"] else "Режим «Без VPN» выключен, трафик снова идёт через VPN. ")
             pall = (api("GET", "/proxies/PROXY") or {}).get("all") or []
             eall = (api("GET", "/proxies/ENTRY") or {}).get("all") or []
             done, bad = [], []
             if en:   # вход (ENTRY) ставим первым: от него зависит цепочка выхода
                 if en in eall and api("PUT", "/proxies/ENTRY", {"name": en}) is not None:
-                    done.append("вход — " + ("автовыбор" if en == "AUTO" else en))
+                    done.append("вход — " + ("автовыбор" if en == "AUTO" else "без VPN, обход блокировок"
+                                             if en == DPI_NAME else en))
                 else:
                     bad.append("вход")
             if ex:
@@ -1416,7 +1999,7 @@ class H(BaseHTTPRequestHandler):
                 _EXIT.update(t=0.0, v=None)
             msg = (("Готово: " + "; ".join(done) + ". Открытые соединения переключены — обновите вкладки." if done else "")
                    + ((" " if done else "") + "Не удалось применить: " + ", ".join(bad) + "." if bad else ""))
-            msg = msg or "Ничего не выбрано."
+            msg = (switch + msg).strip() or "Ничего не выбрано."
         elif self.path == "/check":
             ids = [s["id"] for s in load_subs()]
             ok = sum(api("GET", f"/providers/proxies/{urllib.parse.quote(i)}/healthcheck") is not None for i in ids)
@@ -1448,7 +2031,63 @@ class H(BaseHTTPRequestHandler):
             save_servers([s for s in load_servers() if s.get("id") != sid])
             gen(restart=True)
             msg = "Свой сервер удалён, VPN перезапущен."
+        elif self.path == "/dpi/save":
+            s = load_settings()
+            eng = f.get("engine", "")
+            pv = f.get(f"preset_{eng}", "")
+            if _DPI_JOB.locked():
+                msg = "Идёт подбор стратегии — дождитесь окончания."
+            elif eng not in DPI_ENGINES:
+                msg = "Неизвестный движок."
+            else:
+                if pv == "custom":
+                    args = " ".join(f.get(f"custom_{eng}", "").split())
+                    err = dpi_bad_args(eng, args)
+                elif pv.isdigit() and int(pv) < len(DPI_PRESETS[eng]):
+                    args, err = DPI_PRESETS[eng][int(pv)][1], ""
+                else:
+                    args, err = "", "неизвестная стратегия"
+                if err:
+                    msg = f"Не сохранено: {err}."
+                elif dpi_on(s) and not dpi_installed(eng):
+                    msg = f"{DPI_ENGINES[eng]} не установлен — запустите установщик ещё раз."
+                else:
+                    changed = eng != dpi_engine(s)
+                    s["dpi_engine"], s[f"dpi_{eng}"] = eng, args
+                    s["dpi_domains"] = " ".join(dpi_domains({"dpi_domains": f.get("domains", "")}))
+                    save_settings(s)
+                    if dpi_on(s):
+                        if changed:
+                            dpi_units(True, eng)
+                        else:
+                            dpi_restart(eng)
+                        api("DELETE", "/connections")
+                        msg = "Сохранено, движок обхода перезапущен."
+                    else:
+                        msg = "Сохранено. Включается в «Маршруте»: вход «Без VPN»."
+        elif self.path == "/dpi/test":
+            if not dpi_on():
+                msg = "Сначала включите режим «Без VPN»: «Маршрут» → «Через что подключаемся»."
+            elif not _DPI_JOB.acquire(blocking=False):
+                msg = "Идёт подбор стратегии — дождитесь окончания."
+            else:
+                try:
+                    r = dpi_test()["results"][0]
+                finally:
+                    _DPI_JOB.release()
+                msg = f"Проверка: открылось {r['ok']} из {len(r['domains'])} сайтов."
+        elif self.path == "/dpi/pick":
+            if not dpi_on():
+                msg = "Сначала включите режим «Без VPN»: «Маршрут» → «Через что подключаемся»."
+            elif _DPI_JOB.locked():
+                msg = "Подбор уже идёт."
+            else:
+                threading.Thread(target=dpi_pick, daemon=True).start()
+                time.sleep(0.5)
+                msg = "Подбор стратегии запущен. Интернет «Без VPN» в это время прерывается."
         elif self.path == "/restart":
+            if dpi_on():
+                dpi_units(True, dpi_engine())
             gen(restart=True)
             msg = "VPN перезапущен."
         elif self.path == "/transport":
@@ -1565,7 +2204,8 @@ class H(BaseHTTPRequestHandler):
                   else "#route" if self.path in ("/route", "/check")
                   else "#own" if self.path.startswith("/server/")
                   else "#subs" if self.path.startswith("/sub/")
-                  else "#transport" if self.path == "/transport" else "")
+                  else "#transport" if self.path == "/transport"
+                  else "#dpi" if self.path.startswith("/dpi/") else "")
         self.send(303, "", loc="/?m=" + urllib.parse.quote(msg) + anchor)
 
     def log_message(self, *a):
@@ -1579,7 +2219,19 @@ def main():
     elif cmd == "netd":
         netd()
     elif cmd == "web":
+        threading.Thread(target=dpi_recover, daemon=True).start()
         ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+    elif cmd == "dpi-exec":
+        dpi_exec(sys.argv[2] if len(sys.argv) > 2 else "")
+    elif cmd == "dpi-nft":
+        sys.exit(dpi_nft(len(sys.argv) > 2 and sys.argv[2] == "on"))
+    elif cmd == "dpi-test":
+        if not dpi_on():
+            sys.exit("режим «Без VPN» выключен: включите его в панели («Маршрут» → «Без VPN»)")
+        r = dpi_test()["results"][0]
+        print(f"{DPI_ENGINES[dpi_engine()]}, стратегия «{r['label']}»: открылось {r['ok']} из {len(r['domains'])}")
+        for d in r["domains"]:
+            print(f"  {'ok ' if d['ok'] else 'нет'} {d['d']}: {d['info']}")
     elif cmd in ("version", "--version", "-V"):
         print(f"vpn-box {VERSION}")
     elif cmd == "amnezia-fetch":

@@ -20,6 +20,7 @@ nftables.conf.legacy
 # --- third-party binary (download separately, see vendor/README.md) ---
 /vendor/mihomo
 /vendor/ui/
+/vendor/*.tar.gz
 
 # --- misc ---
 __pycache__/

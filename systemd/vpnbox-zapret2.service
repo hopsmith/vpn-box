@@ -1,0 +1,23 @@
+[Unit]
+Description=vpnbox no-VPN mode: DPI bypass nfqws2 (zapret2)
+After=network.target vpnbox-dpi.service
+Before=mihomo.service
+ConditionPathExists=!/boot/firmware/vpnbox-disable
+
+[Service]
+Type=simple
+# очередь NFQUEUE 200 для соединений пользователя vpnbox-dpi (таблица nftables inet vpnbox_dpi)
+ExecStartPre=/usr/bin/python3 /usr/local/bin/vpnbox dpi-nft on
+# nfqws2 открывает очередь от root и сам переходит на пользователя vpnbox-dpi: его пакеты, как и
+# пакеты ciadpi, идут мимо туннеля mihomo
+ExecStart=/usr/bin/python3 /usr/local/bin/vpnbox dpi-exec nfqws2
+ExecStopPost=/usr/bin/python3 /usr/local/bin/vpnbox dpi-nft off
+Restart=always
+RestartSec=2
+# движку нечего сохранять при остановке; ciadpi может ждать ответа DNS — не ждём его 90 секунд
+TimeoutStopSec=5
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

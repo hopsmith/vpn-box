@@ -1,0 +1,26 @@
+[Unit]
+Description=vpnbox no-VPN mode: DPI bypass proxy ciadpi (ByeDPI) on 127.0.0.1:1080
+After=network.target vpnbox-killswitch.service
+Before=mihomo.service
+# аварийное отключение VPN выключает и обход блокировок
+ConditionPathExists=!/boot/firmware/vpnbox-disable
+
+[Service]
+Type=simple
+# vpnbox берёт стратегию из настроек (они доступны только root) и запускает ciadpi от имени
+# пользователя vpnbox-dpi — его трафик mihomo пропускает мимо туннеля (tun.exclude-uid)
+ExecStart=/usr/bin/python3 /usr/local/bin/vpnbox dpi-exec ciadpi
+# имена сайтов ciadpi узнаёт у DNS mihomo, а не у провайдера (см. /etc/vpnbox/dpi-resolv.conf)
+BindReadOnlyPaths=/etc/vpnbox/dpi-resolv.conf:/etc/resolv.conf
+Restart=always
+RestartSec=2
+# движку нечего сохранять при остановке; ciadpi может ждать ответа DNS — не ждём его 90 секунд
+TimeoutStopSec=5
+LimitNOFILE=65535
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
