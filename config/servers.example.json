@@ -22,6 +22,17 @@
     "password": "REPLACE_WITH_BASE64_32B_PASSWORD"
   },
   {
+    "_comment": "VLESS с шифрованием (VLESS Encryption) поверх gRPC, без TLS. На входе xray нужен grpcSettings.idle_timeout: PING от сервера держит тихие соединения.",
+    "id": "s4grpc",
+    "name": "Мой VPS (VLESS-gRPC)",
+    "type": "vless-grpc",
+    "server": "203.0.113.40",
+    "port": 20445,
+    "uuid": "00000000-0000-0000-0000-000000000000",
+    "encryption": "REPLACE_WITH_mlkem768x25519plus.native.0rtt.KEY",
+    "service_name": "REPLACE_WITH_SERVICE_NAME"
+  },
+  {
     "_comment": "AmneziaWG — прямой вход (без dialer-proxy): появляется в меню «Через что подключаемся», а не в выходе.",
     "id": "s3awg",
     "name": "AmneziaWG",

@@ -37,7 +37,8 @@ def save_subs(subs):
 
 
 def load_servers():
-    """«Свои» серверы (одиночные VPS). Формат записи: {id,name,type:"vless-reality",server,port,uuid,pbk,sid,sni,flow,fp}."""
+    """«Свои» серверы (одиночные VPS). Формат записи: {id,name,type:"vless-reality",server,port,uuid,pbk,sid,sni,flow,fp},
+    {id,name,type:"vless-grpc",server,port,uuid,encryption,service_name}, ss2022 и awg — см. config/servers.example.json."""
     data = load_json(SERVERS, [])
     return data if isinstance(data, list) else []
 

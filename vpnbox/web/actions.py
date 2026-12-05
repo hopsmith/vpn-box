@@ -19,7 +19,7 @@ from ..config import (NET_CHOICES, WIFI_MODES, load_servers, load_settings, load
 from ..dpi import (DPI_NAME, dpi_busy, dpi_domains, dpi_engine, dpi_installed, dpi_on, dpi_pick, dpi_restart,
                    dpi_test_locked, dpi_units)
 from ..dpi_strategies import DPI_ENGINES, DPI_PRESETS, dpi_bad_args
-from ..links import amnezia_is_premium_key, parse_awg_conf, parse_vless_reality
+from ..links import amnezia_is_premium_key, parse_awg_conf, parse_vless_grpc, parse_vless_reality
 from ..mihomo import TEST_URL, api, exit_info_reset, gen, mihomo_wait
 from ..network import AP, AP_CHANNEL, HOLD, ap_sync, nm_active, wifi_cache, wifi_profiles, wifi_saved, wifi_scan, wired_ports
 from ..system import run
@@ -224,13 +224,14 @@ def act_sub_refresh(f, client):
 def act_server_add(f, client):
     link = f.get("link", "")
     name = re.sub(r'[\x00-\x1f"<>]', "", f.get("name", "")).strip()[:40]
-    rec = parse_vless_reality(link, name) or parse_awg_conf(link, name)
+    rec = parse_vless_reality(link, name) or parse_vless_grpc(link, name) or parse_awg_conf(link, name)
     if not rec:
         if amnezia_is_premium_key(link):
             return bad("Это Premium-ключ Amnezia: в нём только ключ доступа, самого сервера нет. Экспортируйте из "
                        "приложения Amnezia конфиг AmneziaWG (.conf или vpn:// с сервером) или выполните на Pi: "
                        "vpnbox amnezia-fetch '<ключ>'.", "servers")
-        return bad("Нужна ссылка vless://…reality… или конфиг AmneziaWG (.conf или vpn:// с сервером).", "servers")
+        return bad("Нужна ссылка vless://…reality…, vless://…type=grpc… с шифрованием или конфиг AmneziaWG "
+                   "(.conf или vpn:// с сервером).", "servers")
     servers = load_servers()
     servers.append(rec)
     save_servers(servers)

@@ -44,6 +44,17 @@ class MihomoConfig(unittest.TestCase):
         self.assertNotIn(DPI_NAME, names(config()))
         self.assertIn(DPI_NAME, names(config({"entry_dpi": True}, uid=999)))
 
+    def test_vless_grpc_exit_goes_through_entry(self):
+        grpc = {"id": "x2", "name": "Мой gRPC", "type": "vless-grpc", "server": "203.0.113.20", "port": 20445,
+                "uuid": "00000000-0000-4000-8000-000000000000", "encryption": "mlkem768x25519plus.native.0rtt.KEY",
+                "service_name": "svc"}
+        cfg = config(servers=[grpc])
+        p = next(x for x in cfg["proxies"] if x["name"] == "Мой gRPC")
+        self.assertEqual((p["type"], p["network"], p["tls"], p["encryption"], p["grpc-opts"], p["dialer-proxy"]),
+                         ("vless", "grpc", False, "mlkem768x25519plus.native.0rtt.KEY", {"grpc-service-name": "svc"},
+                          "ENTRY"))
+        self.assertIn("Мой gRPC", self.groups(cfg)["PROXY"]["proxies"])
+
 
 class RussianServers(unittest.TestCase):
     """Серверы в России не используются: проверка выражения, которое mihomo применяет к названиям узлов."""

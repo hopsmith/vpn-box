@@ -1,4 +1,4 @@
-"""Разбор ссылок и конфигов своих серверов: VLESS-Reality, Shadowsocks-2022, AmneziaWG (.conf и vpn://)."""
+"""Разбор ссылок и конфигов своих серверов: VLESS-Reality, VLESS-gRPC, Shadowsocks-2022, AmneziaWG (.conf и vpn://)."""
 
 import base64
 import json
@@ -23,6 +23,25 @@ def parse_vless_reality(link, name=""):
             "server": u.hostname, "port": u.port, "uuid": urllib.parse.unquote(u.username or ""),
             "pbk": q["pbk"], "sid": q.get("sid", ""), "sni": q.get("sni", u.hostname),
             "flow": q.get("flow", "xtls-rprx-vision"), "fp": q.get("fp", "chrome")}
+
+
+def parse_vless_grpc(link, name=""):
+    """vless://…type=grpc… с VLESS Encryption, без TLS -> запись servers.json, или None если ссылка не та.
+    На таком входе xray сам шлёт PING по HTTP/2 (idle_timeout), поэтому тихое соединение не закрывают серверы
+    подписки, которые рвут простаивающие соединения примерно через две минуты."""
+    link = (link or "").strip()
+    u = urllib.parse.urlsplit(link)
+    if u.scheme != "vless" or not u.hostname or not u.port:
+        return None
+    q = dict(urllib.parse.parse_qsl(u.query))
+    enc = q.get("encryption", "none")
+    if q.get("type") != "grpc" or enc == "none" or q.get("security", "none") != "none" or not q.get("serviceName"):
+        return None
+    frag = urllib.parse.unquote(link.split("#", 1)[1]) if "#" in link else ""
+    nm = (name or frag).strip() or u.hostname
+    return {"id": "x" + uuid.uuid4().hex[:8], "name": nm, "type": "vless-grpc",
+            "server": u.hostname, "port": u.port, "uuid": urllib.parse.unquote(u.username or ""),
+            "encryption": enc, "service_name": q["serviceName"]}
 
 
 def awg_opts(a):

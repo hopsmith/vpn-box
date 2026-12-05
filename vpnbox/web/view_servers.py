@@ -55,7 +55,7 @@ def _own(s):
     if not rows:
         rows = "<li class=mut>Своих серверов нет.</li>"
     return f"""<h3>Свои серверы</h3>
-<p class=hintline><b>Выход</b> (VLESS-Reality, Shadowsocks-2022) — ваш VPS: через него трафик выходит в интернет,
+<p class=hintline><b>Выход</b> (VLESS-Reality, VLESS-gRPC, Shadowsocks-2022) — ваш VPS: через него трафик выходит в интернет,
 а Pi подключается к нему только через вход, поэтому провайдер его не видит. <b>Вход</b> (AmneziaWG) — сам
 пробивает блокировки и работает одним шагом.</p>
 <ul class=rows>{rows}</ul>
@@ -64,7 +64,7 @@ def _own(s):
 <label class=f>Название<input name=name maxlength=40 placeholder="например, Мой VPS"></label>
 <label class=f>Ссылка или конфиг<textarea name=link rows=3 required spellcheck=false
  placeholder="vless://…reality…   или   [Interface]…   или   vpn://…"></textarea></label>
-<p class=hintline>Роль определится сама: VLESS-Reality — выход, AmneziaWG (.conf или vpn:// с сервером) — вход.</p>
+<p class=hintline>Роль определится сама: VLESS (Reality или gRPC) — выход, AmneziaWG (.conf или vpn:// с сервером) — вход.</p>
 <div class=actions><button class=pri>Добавить</button></div></form></details>"""
 
 

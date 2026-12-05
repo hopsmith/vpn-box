@@ -39,7 +39,7 @@ DIRECT_DNS = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "tcp://1
 
 def manual_proxies():
     """Свои серверы -> список прокси mihomo + их имена для групп.
-    VLESS-Reality и SS-2022 ходят ТОЛЬКО через вход-VPN (dialer-proxy: ENTRY) — напрямую бокс к ним
+    VLESS-Reality, VLESS-gRPC и SS-2022 ходят ТОЛЬКО через вход-VPN (dialer-proxy: ENTRY) — напрямую бокс к ним
     не подключается (так работает и американский с заблокированным в РФ IP); весь трафик на такой
     сервер выходит именно на нём (вход — лишь первый хоп).
     ИСКЛЮЧЕНИЕ — AmneziaWG (type "awg"): это обфусцированный UDP, он сам пробивает DPI, поэтому идёт
@@ -59,6 +59,13 @@ def manual_proxies():
             if s.get("flow"):
                 p["flow"] = s["flow"]
             out.append(p)
+        elif t == "vless-grpc":
+            # PING по HTTP/2 шлёт сам сервер (idle_timeout), так тихие соединения переживают таймаут входа
+            out.append({
+                "name": s["name"], "type": "vless", "server": s["server"], "port": int(s["port"]),
+                "uuid": s["uuid"], "encryption": s["encryption"], "network": "grpc", "tls": False, "udp": True,
+                "grpc-opts": {"grpc-service-name": s["service_name"]}, "dialer-proxy": "ENTRY",
+            })
         elif t == "ss2022":
             out.append({
                 "name": s["name"], "type": "ss", "server": s["server"], "port": int(s["port"]),

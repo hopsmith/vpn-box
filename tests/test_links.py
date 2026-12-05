@@ -3,7 +3,7 @@ import json
 import unittest
 import zlib
 
-from vpnbox.links import amnezia_is_premium_key, parse_awg_conf, parse_vless_reality
+from vpnbox.links import amnezia_is_premium_key, parse_awg_conf, parse_vless_grpc, parse_vless_reality
 
 
 def amnezia_url(obj):
@@ -22,6 +22,24 @@ class VlessReality(unittest.TestCase):
         self.assertIsNone(parse_vless_reality("vless://u@203.0.113.5:443?security=tls"))
         self.assertIsNone(parse_vless_reality("vless://u@203.0.113.5?security=reality&pbk=K"))   # без порта
         self.assertIsNone(parse_vless_reality("https://example.com"))
+
+
+class VlessGrpc(unittest.TestCase):
+    LINK = ("vless://00000000-0000-4000-8000-000000000000@203.0.113.5:20445?encryption=mlkem768x25519plus.native.0rtt.KEY"
+            "&type=grpc&serviceName=svc&mode=gun#Мой%20gRPC")
+
+    def test_parses_grpc_link(self):
+        r = parse_vless_grpc(self.LINK)
+        self.assertEqual((r["type"], r["server"], r["port"], r["encryption"], r["service_name"], r["name"]),
+                         ("vless-grpc", "203.0.113.5", 20445, "mlkem768x25519plus.native.0rtt.KEY", "svc", "Мой gRPC"))
+        self.assertIsNone(parse_vless_reality(self.LINK))
+
+    def test_rejects_without_encryption_grpc_or_with_tls(self):
+        self.assertIsNone(parse_vless_grpc(self.LINK.replace("encryption=mlkem768x25519plus.native.0rtt.KEY",
+                                                             "encryption=none")))
+        self.assertIsNone(parse_vless_grpc(self.LINK.replace("type=grpc", "type=ws")))
+        self.assertIsNone(parse_vless_grpc(self.LINK.replace("&mode=gun", "&mode=gun&security=tls")))
+        self.assertIsNone(parse_vless_grpc(self.LINK.replace("serviceName=svc&", "")))
 
 
 class AmneziaWG(unittest.TestCase):
