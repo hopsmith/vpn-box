@@ -260,12 +260,12 @@ def gen(restart=False):
         subprocess.run(["systemctl", "restart", "mihomo"], check=False)
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, timeout=60):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(API + path, data=data, method=method,
                                  headers={"Authorization": f"Bearer {secret()}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
             return json.loads(body) if body else {}
     except Exception:  # noqa: BLE001

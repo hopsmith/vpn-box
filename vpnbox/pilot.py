@@ -10,15 +10,17 @@
 
   * группы автовыбора (AUTO и «Авто · подписка») — это select, служба сама выбирает в них узел;
     первый пункт каждой — скрытый url-test mihomo (~fast…): он работает, пока служба не выбрала узел;
-  * раз в WATCH секунд проверяется вход, через который сейчас идёт трафик; две неудачи подряд —
-    переключение на запасной, проверенный только что (новые соединения сразу идут через него,
-    открытые соединения через прежний вход не обрываются принудительно);
+  * раз в WATCH секунд проверяется путь, которым сейчас идёт трафик; две неудачи подряд —
+    сразу переключение на запасной, проверенный в последние полминуты, без новой проверки
+    (новые соединения сразу идут через него, открытые через прежний вход не обрываются
+    принудительно); если свежих запасных нет — запасные проверяются тут же;
   * несколько запасных держатся проверенными (раз в STANDBY_EVERY секунд);
   * раз в SCAN_EVERY секунд, после смены выхода и когда запасных мало, проверяются все узлы;
     на заметно более быстрый вход служба переходит сама (с запасом, чтобы не прыгать);
   * узел, на котором оборвалась связь, на BENCH секунд «на скамейке»;
-  * если через выбранный выход не отвечает ни один вход, виноват выход, а не входы:
-    служба никого не наказывает и ждёт (выход меняется в панели).
+  * если через выбранный выход не отвечает ни один вход, а сами входы работают, виноват выход:
+    входы не наказываются и не перебираются впустую. Выход служба НЕ меняет никогда: трафик идёт
+    только через выход, выбранный в панели; не работает он — интернета нет.
 """
 
 import json
@@ -32,13 +34,13 @@ from concurrent.futures import ThreadPoolExecutor
 from .mihomo import AUTO_EXCLUDE, FAST_PREFIX, PROBE_PREFIX, PROBE_SLOTS, TEST_URL, api, probe_clone
 from .system import log, write_file
 
-WATCH = 15            # проверка рабочего входа, с
-STANDBY_EVERY = 60    # проверка запасных, с
+WATCH = 5             # проверка рабочего пути, с
+STANDBY_EVERY = 30    # проверка запасных, с: при обрыве свежепроверенный запасной берётся сразу
 SCAN_EVERY = 600      # проверка всех узлов, с
 STANDBYS = 3          # сколько запасных держать проверенными
 BENCH = 600           # «скамейка» для узла, на котором оборвалась связь, с
 TIMEOUT_MS = 5000     # одна проверка цепочки при обходе всех узлов
-WATCH_TIMEOUT_MS = 3000   # проверка рабочего входа и запасных: обрыв замечается быстрее
+WATCH_TIMEOUT_MS = 2500   # проверка рабочего пути и запасных: обрыв замечается быстрее
 GAIN_MS, GAIN_RATIO = 60, 0.7   # переход на более быстрый: быстрее хотя бы на 60 мс и на 30 %
 EXIT_DOWN_RETRY = 120   # выход недоступен: проверять все входы не чаще, с
 SAMPLES = 3           # по скольким последним проверкам судим об узле
@@ -46,6 +48,14 @@ STATUS = "/run/vpnbox-pilot.json"
 
 _EXCLUDE = re.compile(AUTO_EXCLUDE)
 _q = urllib.parse.quote
+
+
+def mihomo_call(method, path, body=None):
+    """API mihomo с коротким ожиданием: при недоступном выходе или входе mihomo отвечает на проверку
+    задержки не за указанный в ней timeout, а много позже — ждём не дольше timeout + 1 с (без этого
+    один обход всех узлов шёл десятки минут, а обрыв входа замечался на секунды позже)."""
+    m = re.search(r"[?&]timeout=(\d+)", path) if "/delay?" in path else None
+    return api(method, path, body, timeout=int(m.group(1)) / 1000 + 1 if m else 15)
 
 
 def exit_label(exit_):
@@ -77,8 +87,9 @@ class Node:
 
 
 class Pilot:
-    def __init__(self, call=api, clock=time.monotonic, sleep=time.sleep, status_path=STATUS):
+    def __init__(self, call=mihomo_call, clock=time.monotonic, sleep=time.sleep, status_path=STATUS):
         self.call, self.clock, self.sleep, self.status_path = call, clock, sleep, status_path
+        self.own_exits = []
         self.nodes = {}            # имя узла -> Node
         self.exit = None           # выход, для которого собраны оценки
         self.slots = threading.Semaphore(PROBE_SLOTS)
@@ -94,6 +105,8 @@ class Pilot:
         if not px:
             return None, None, None
         g = {k: v for k, v in px.items() if is_driven(k) and v.get("type") == "Selector"}
+        # свои выходы, которые можно проверить через пробник (у них есть копии ~probeN|выход)
+        self.own_exits = [n for n in (px.get("PROXY") or {}).get("all", []) if probe_clone(1, n) in px]
         return g, (px.get("PROXY") or {}).get("now", ""), (px.get("ENTRY") or {}).get("now", "")
 
     def candidates(self):
@@ -126,13 +139,17 @@ class Pilot:
                 self.free.append(slot)
             self.slots.release()
 
-    def measure(self, names, exit_, timeout=TIMEOUT_MS):
-        """Проверить узлы параллельно (по числу пробников) и записать результат."""
+    def probe(self, names, exit_, timeout=TIMEOUT_MS):
+        """Проверить узлы параллельно (по числу пробников), ничего не записывая."""
         names = list(names)
         if not names:
             return {}
         with ThreadPoolExecutor(max_workers=PROBE_SLOTS) as ex:
-            res = dict(zip(names, ex.map(lambda n: self.test(n, exit_, timeout), names)))
+            return dict(zip(names, ex.map(lambda n: self.test(n, exit_, timeout), names)))
+
+    def measure(self, names, exit_, timeout=TIMEOUT_MS):
+        """Проверить узлы и записать результат в оценки для выхода exit_."""
+        res = self.probe(names, exit_, timeout)
         now = self.clock()
         for n, ms in res.items():
             self.nodes.setdefault(n, Node()).add(ms, now)
@@ -183,8 +200,8 @@ class Pilot:
         log(f"проверка всех входов через {exit_label(exit_)}: работают {ok} из {len(res)} "
             f"за {self.clock() - t0:.0f} с")
         if not ok:
-            self.suspect_exit(exit_)
             self.next_scan = self.clock() + EXIT_DOWN_RETRY   # не перебирать все входы каждые 15 с
+            self.exit_failed(exit_, sorted(cand)[:6])
             return
         self.set_exit_ok()
         self.choose(groups, cand)
@@ -194,6 +211,17 @@ class Pilot:
             log(f"через {exit_label(exit_)} не работает ни один вход — похоже, недоступен сам выход "
                 "или у Pi нет интернета; входы не меняю")
         self.exit_down = True
+
+    def exit_failed(self, exit_, entries):
+        """Через выход не прошёл ни один из входов entries: проверить сами входы, чтобы в журнале было
+        ясно, кто виноват. Выход не меняется — трафик идёт только через выбранный."""
+        if exit_ in self.own_exits and any(self.probe(entries, "ENTRY", WATCH_TIMEOUT_MS).values()):
+            if not self.exit_down:
+                log(f"{exit_label(exit_)} не отвечает, входы работают — интернета нет, пока выход не заработает "
+                    "(выход служба не меняет)")
+            self.exit_down = True
+            return
+        self.suspect_exit(exit_)
 
     def set_exit_ok(self):
         if self.exit_down:
@@ -220,26 +248,48 @@ class Pilot:
             return
         if self.exit_down and self.clock() < self.next_scan:
             return                                   # выход недоступен — ждать проверки всех входов
-        alone_ok = self.measure([cur], exit_, WATCH_TIMEOUT_MS)[cur]
-        why = ("трафик через вход не идёт, хотя сам вход проверку проходит, — переключение на запасной"
-               if alone_ok else "связь через вход оборвалась, переключение на запасной")
         cand = self.candidates()
         members = [m for m in info.get("all", []) if m in cand]
-        for n in self.ranked(members, skip={cur})[:STANDBYS + 2]:
-            if self.measure([n], exit_, WATCH_TIMEOUT_MS)[n]:
+        standbys = self.ranked(members, skip={cur})[:STANDBYS]
+        # горячая замена: запасной, проверенный совсем недавно, — сразу, без новой проверки
+        fresh = self.clock() - (STANDBY_EVERY + 2 * WATCH)
+        hot = next((n for n in standbys if self.nodes[n].tested >= fresh), None)
+        if hot and self.put(entry, hot, "связь через вход оборвалась, переключение на проверенный запасной"):
+            if self.real_path():
+                self.nodes.setdefault(cur, Node()).bench_until = self.clock() + BENCH
+                self.set_exit_ok()
+                self.replace_elsewhere(groups, entry, cur)
+                return
+            # через запасной тоже не идёт — скорее всего, дело не во входе: вернуть прежний и разобраться
+            self.call("PUT", "/proxies/" + _q(entry), {"name": cur})
+            log("через запасной трафик тоже не идёт — вернул прежний вход, проверяю входы и выход")
+        via = self.measure([cur] + standbys, exit_, WATCH_TIMEOUT_MS)
+        why = ("трафик через вход не идёт, хотя цепочка через него проверку проходит, — переключение на запасной"
+               if via[cur] else "связь через вход оборвалась, переключение на запасной")
+        for n in standbys:
+            if via[n]:
                 self.nodes[cur].bench_until = self.clock() + BENCH
                 self.put(entry, n, why)
                 ok = self.real_path()
                 log("после переключения трафик идёт" if ok else "после переключения трафик пока не идёт")
                 if ok:
                     self.set_exit_ok()
-                for g, gi in groups.items():   # тот же узел в других группах автовыбора — тоже заменить
-                    if g != entry and gi.get("now") == cur:
-                        self.next_scan = 0
+                self.replace_elsewhere(groups, entry, cur)
                 return
-        # запасные не помогли: проверить все входы (если не работает ни один — виноват выход)
+        if not via[cur] and exit_ in self.own_exits:
+            # ни вход, ни запасные не проходят к выходу: если сами входы работают — виноват выход
+            self.exit_failed(exit_, [cur] + standbys)
+            if self.exit_down:
+                self.next_scan = min(self.next_scan, self.clock() + EXIT_DOWN_RETRY)
+                return
+        # проверить все входы (если не работает ни один — виноват выход)
         log(f"{entry}: вход не отвечает, запасные тоже — проверяю все входы")
         self.scan(groups, exit_)
+
+    def replace_elsewhere(self, groups, entry, cur):
+        """Тот же узел выбран в других группах автовыбора — заменить и там (проверкой всех входов)."""
+        if any(g != entry and gi.get("now") == cur for g, gi in groups.items()):
+            self.next_scan = 0
 
     def standby(self, groups, exit_):
         """Держать проверенными лучшие запасные каждой группы."""

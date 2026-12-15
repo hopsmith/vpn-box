@@ -7,26 +7,42 @@ from vpnbox.mihomo import FAST_PREFIX, PROBE_PREFIX
 
 
 class FakeMihomo:
-    """API mihomo без mihomo: узел -> задержка цепочки через свой выход (0 — цепочка не проходит)."""
+    """API mihomo без mihomo. chain: узел -> мс цепочки через основной выход (0 — не проходит);
+    сам узел (без выхода) отвечает всегда, другие свои выходы работают, пока они в exits_up."""
 
-    def __init__(self, chain, exit_="Мой VPS", entry="AUTO"):
-        self.chain = dict(chain)                 # имя узла -> мс через выход
-        self.exit_ok = True
-        self.stuck = set()                       # узлы, через которые «застрял» рабочий путь (пробники проходят)
-        self.exit, self.entry = exit_, entry
+    def __init__(self, chain, exit_="Мой VPS", entry="AUTO", others=()):
+        self.chain = dict(chain)
+        self.exit_ok = True                      # основной выход жив
+        self.primary = exit_
+        self.exits_up = set(others)              # другие свои выходы, которые работают
+        self.stuck = set()                       # узлы, через которые «застрял» рабочий путь
+        self.alone = {n: 50 for n in chain}      # сам узел, без своего выхода
         names = list(chain)
         self.sel = {"AUTO": FAST_PREFIX, "Авто · Тест": f"{FAST_PREFIX} · s1", "PROXY": exit_, "ENTRY": entry}
-        self.all = {"AUTO": [FAST_PREFIX] + names, "Авто · Тест": [f"{FAST_PREFIX} · s1"] + names}
+        self.all = {"AUTO": [FAST_PREFIX] + names, "Авто · Тест": [f"{FAST_PREFIX} · s1"] + names,
+                    "PROXY": ["ENTRY", exit_] + list(others)}
         self.puts = []
+
+    def ms(self, node, exit_):
+        if exit_ in ("", "ENTRY"):
+            return self.alone.get(node, 0)
+        if exit_ == self.primary:
+            return self.chain.get(node, 0) if self.exit_ok else 0
+        return 120 if exit_ in self.exits_up else 0
 
     def __call__(self, method, path, body=None):
         path = urllib.parse.unquote(path)
         if path == "/proxies":
             px = {g: {"type": "Selector", "now": self.sel[g], "all": self.all.get(g, [])} for g in self.sel}
+            for k in range(1, 4):
+                for e in self.all["PROXY"][1:]:
+                    px[f"{PROBE_PREFIX}{k}|{e}"] = {"type": "Vless"}
             return {"proxies": px}
         if path == "/providers/proxies":
             return {"providers": {"s1": {"vehicleType": "HTTP",
                                          "proxies": [{"name": n, "type": "Vless"} for n in self.chain]}}}
+        if path == "/connections":
+            return {}
         name = path[len("/proxies/"):]
         if method == "PUT":
             self.sel[name] = body["name"]
@@ -35,13 +51,12 @@ class FakeMihomo:
             return {}
         if name.startswith("PROXY/delay?"):
             node = self.sel[self.sel["ENTRY"]]
-            ms = self.chain.get(node, 0) if self.exit_ok and node not in self.stuck else 0
+            ms = 0 if node in self.stuck else self.ms(node, self.sel["PROXY"])
             return {"delay": ms} if ms else None
         if "/delay?" in name:
             target = name.split("/delay?")[0]
-            slot = target.split("|")[0]
-            node = self.sel.get(slot)
-            ms = self.chain.get(node, 0) if self.exit_ok else 0
+            slot, _, exit_ = target.partition("|")
+            ms = self.ms(self.sel.get(slot), exit_)
             return {"delay": ms} if ms else None
         return None
 
@@ -82,6 +97,24 @@ class Pilot(unittest.TestCase):
             p.step()
             t[0] = p.next_scan
         self.assertEqual(fake.sel["AUTO"], "[Тест] A")
+
+    def test_hot_switch_uses_fresh_standby_without_retesting(self):
+        fake = FakeMihomo({"[Тест] A": 100, "[Тест] B": 180})
+        p, t = make(fake)
+        p.step()
+        probes = {"n": 0}
+        real = fake.__call__
+
+        def count(method, path, body=None):
+            if "~probe" in urllib.parse.unquote(path) and "/delay?" in path:
+                probes["n"] += 1
+            return real(method, path, body)
+        p.call = count
+        fake.chain["[Тест] A"] = 0
+        t[0] += pilot.WATCH
+        p.step()
+        self.assertEqual(fake.sel["AUTO"], "[Тест] B")
+        self.assertEqual(probes["n"], 0)          # переключение без новых проверок — мгновенно
 
     def test_one_lost_check_is_not_a_switch(self):
         fake = FakeMihomo({"[Тест] A": 100, "[Тест] B": 180})
@@ -167,7 +200,7 @@ class Pilot(unittest.TestCase):
         p, t = make(fake)
         p.step()
         fake.sel["PROXY"] = "ENTRY"
-        fake.chain["[Тест] A"] = 0
+        fake.alone["[Тест] A"] = 0
         t[0] += pilot.WATCH
         p.step()
         self.assertEqual(p.exit, "ENTRY")
@@ -187,6 +220,27 @@ class Pilot(unittest.TestCase):
         p.release()
         self.assertEqual(fake.sel["AUTO"], FAST_PREFIX)
         self.assertEqual(fake.sel["Авто · Тест"], f"{FAST_PREFIX} · s1")
+
+    def test_dead_exit_is_never_replaced(self):
+        # трафик идёт только через выбранный выход: другой свой сервер не подставляется
+        fake = FakeMihomo({"[Тест] A": 100, "[Тест] B": 180}, others=["Другой"])
+        p, t = make(fake)
+        p.step()
+        fake.exit_ok = False
+        for _ in range(10):
+            t[0] += pilot.WATCH
+            p.step()
+        self.assertEqual(fake.sel["PROXY"], "Мой VPS")
+        self.assertTrue(p.exit_down)
+        self.assertNotIn("PROXY", [g for g, _ in fake.puts])
+
+    def test_api_wait_follows_check_timeout(self):
+        from unittest import mock
+        with mock.patch("vpnbox.pilot.api") as a:
+            pilot.mihomo_call("GET", "/proxies/PROXY/delay?url=x&timeout=2500")
+            self.assertEqual(a.call_args.kwargs["timeout"], 3.5)
+            pilot.mihomo_call("GET", "/proxies")
+            self.assertEqual(a.call_args.kwargs["timeout"], 15)
 
     def test_mihomo_down_is_harmless(self):
         p, _ = make(lambda *a, **k: None)
