@@ -7,7 +7,7 @@ from tests.fakes import SERVERS, SETTINGS, SUBS
 from vpnbox import VERSION
 from vpnbox.dpi import DPI_NAME
 from vpnbox.dpi_strategies import DPI_ENGINES, DPI_PRESETS, dpi_bad_args
-from vpnbox.mihomo import AUTO_EXCLUDE, RU_SERVERS, build_config
+from vpnbox.mihomo import AUTO_EXCLUDE, FAST_PREFIX, PROBE_PREFIX, PROBE_SLOTS, RU_SERVERS, build_config, probe_clone
 from vpnbox.update import upd_notes, ver_tuple
 
 
@@ -32,8 +32,31 @@ class MihomoConfig(unittest.TestCase):
 
     def test_empty_groups_block_instead_of_leaking(self):
         for name, grp in self.groups(config(servers=[])).items():
-            if grp["type"] == "url-test":
-                self.assertEqual(grp.get("empty-fallback"), "REJECT", name)
+            self.assertEqual(grp.get("empty-fallback"), "REJECT", name)
+
+    def test_auto_groups_driven_by_pilot_with_native_fallback(self):
+        g = self.groups(config())
+        for name, fast in (("AUTO", FAST_PREFIX), ("Авто · Тест", f"{FAST_PREFIX} · s1")):
+            self.assertEqual(g[name]["type"], "select")
+            self.assertEqual(g[name]["proxies"], [fast])           # пока служба не выбрала — url-test mihomo
+            self.assertEqual(g[name]["exclude-filter"], AUTO_EXCLUDE)
+            self.assertEqual((g[fast]["type"], g[fast]["hidden"]), ("url-test", True))
+            self.assertEqual(g[fast]["exclude-filter"], AUTO_EXCLUDE)
+
+    def test_probes_test_chains_without_touching_traffic(self):
+        cfg = config()
+        g = self.groups(cfg)
+        px = {p["name"]: p for p in cfg["proxies"]}
+        for k in range(1, PROBE_SLOTS + 1):
+            probe = g[f"{PROBE_PREFIX}{k}"]
+            self.assertTrue(probe["hidden"])
+            self.assertEqual(probe["exclude-type"], "Direct")    # пробник не уводит на прямой путь
+            clone = px[probe_clone(k, "Мой VPS")]
+            self.assertEqual(clone["dialer-proxy"], f"{PROBE_PREFIX}{k}")
+            self.assertEqual(clone["server"], px["Мой VPS"]["server"])
+        visible = set(g["PROXY"]["proxies"]) | set(g["ENTRY"]["proxies"])
+        self.assertFalse([n for n in visible if n.startswith("~")])
+        self.assertEqual(px["Мой VPS"]["dialer-proxy"], "ENTRY")
 
     def test_subscription_downloads_go_direct(self):
         prov = config()["proxy-providers"]["s1"]

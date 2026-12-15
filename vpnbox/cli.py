@@ -2,7 +2,7 @@
 
 import sys
 
-from . import VERSION, amnezia, dpi, mihomo, netd, update, updater
+from . import VERSION, amnezia, dpi, mihomo, netd, pilot, update, updater
 from .web import server
 
 USAGE = f"""vpnbox (vpn-box {VERSION}) — VPN-шлюз на mihomo для Raspberry Pi.
@@ -10,6 +10,8 @@ USAGE = f"""vpnbox (vpn-box {VERSION}) — VPN-шлюз на mihomo для Raspb
   vpnbox gen [--restart]     собрать /etc/mihomo/config.yaml из подписок и своих серверов
   vpnbox web                 панель управления на :80 (доступна только из раздаваемых сетей)
   vpnbox netd                выбор режима Wi-Fi: клиент (выход в интернет) или точка доступа (раздача)
+  vpnbox pilot               автовыбор входа: проверяет цепочки вход → выход и сам меняет неработающий вход
+         pilot --release     вернуть выбор входа mihomo (служба делает это сама при остановке)
   vpnbox dpi-test            проверить сайты через обход блокировок без VPN (режим «Без VPN» включён)
   vpnbox update              обновить vpn-box до последней версии с GitHub (настройки сохраняются)
          update --check      только узнать, есть ли новая версия и что в ней
@@ -40,6 +42,8 @@ def main(argv=None):
         server.serve()
     elif cmd == "netd":
         netd.netd()
+    elif cmd == "pilot":
+        pilot.pilot(release="--release" in rest)
     elif cmd == "dpi-exec":
         dpi.dpi_exec(rest[0] if rest else "")
     elif cmd == "dpi-nft":

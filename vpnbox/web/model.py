@@ -14,7 +14,7 @@ from .. import VERSION
 from ..config import load_servers, load_settings, load_subs
 from ..dpi import DPI_NAME, dpi_active, dpi_engine, dpi_installed, dpi_on, dpi_state
 from ..dpi_strategies import DPI_ENGINES
-from ..mihomo import api, exit_info, last_delay
+from ..mihomo import FAST_PREFIX, api, exit_info, last_delay
 from ..network import (AP, LAN_GW, ap_clients, killswitch_active, nm_active, uplinks, wifi_cache, wifi_saved,
                        wifi_scan, wired_ports, wlan_band)
 from ..system import run
@@ -46,6 +46,15 @@ def _carrier(dev):
         return False
 
 
+def auto_group(name):
+    """Группа автовыбора. Пока служба автовыбора не выбрала узел, в группе выбран скрытый url-test
+    (~fast…) — тогда «сейчас» берётся из него: это узел, через который идёт трафик."""
+    g = api("GET", "/proxies/" + urllib.parse.quote(name)) or {}
+    if g.get("now", "").startswith(FAST_PREFIX):
+        g = dict(g, now=(api("GET", "/proxies/" + urllib.parse.quote(g["now"])) or {}).get("now", ""))
+    return g
+
+
 class Snapshot:
     """Состояние Pi на момент открытия страницы — всё, что нужно для показа, собранное за один раз."""
 
@@ -59,11 +68,10 @@ class Snapshot:
         self.mihomo_on = run(["systemctl", "is-active", "mihomo"])[1] == "active"
         self.proxy = api("GET", "/proxies/PROXY") or {}       # выход
         self.entry = api("GET", "/proxies/ENTRY") or {}       # вход
-        self.auto = api("GET", "/proxies/AUTO") or {}
+        self.auto = auto_group("AUTO")
         prov = (api("GET", "/providers/proxies") or {}).get("providers") or {}
         self.nodes = {k: v.get("proxies", []) for k, v in prov.items() if v.get("vehicleType") == "HTTP"}
-        self.groups = {s["id"]: api("GET", "/proxies/" + urllib.parse.quote(f"Авто · {s['name']}")) or {}
-                       for s in self.subs}
+        self.groups = {s["id"]: auto_group(f"Авто · {s['name']}") for s in self.subs}
         self.own = {s["name"]: api("GET", "/proxies/" + urllib.parse.quote(s["name"])) or {} for s in self.servers}
         self.entry_now = self.entry.get("now", "")
         self.exit_now = self.proxy.get("now", "")
@@ -173,7 +181,7 @@ def _entry(s):
             return {"state": "bad", "chip": "не отвечают", "value": "ни один сервер VPN не отвечает",
                     "detail": "интернет заблокирован — выберите другой вход или проверьте подписку"}
         where = "из всех подписок" if now == "AUTO" else f"в «{esc(sub['name'])}»"
-        return {"state": "ok", "chip": "работает", "value": f"VPN, самый быстрый {where}",
+        return {"state": "ok", "chip": "работает", "value": f"VPN, лучший рабочий {where}",
                 "detail": f"сейчас {esc(node_name(pick))}{_delay(s.node(pick))}"}
     own = next((x for x in s.servers if x["name"] == now), None)
     info = s.own.get(now, {}) if own else s.node(now)

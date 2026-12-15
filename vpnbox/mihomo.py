@@ -31,6 +31,18 @@ RU_SERVERS = ("(?i)🇷🇺|росси|russia|госуслуг|москв|moscow
 # серверы, которые можно выбрать вручную, но не автоматически: «белые списки» и Казахстан
 AUTO_EXCLUDE = "(?i)белые списки|kazakhstan|казахстан"
 
+# Автовыбор входа ведёт служба vpnbox-pilot (pilot.py): AUTO и «Авто · подписка» — select, первый пункт —
+# скрытый url-test mihomo (~fast…), он работает, пока служба не выбрала проверенный узел. Пробники
+# (~probeN, тоже скрытые) и копии своих выходов поверх них (~probeN|выход) — для проверки цепочки
+# «вход → выход» без участия рабочего трафика. Имена с «~» — служебные: в меню панели их нет.
+FAST_PREFIX = "~fast"
+PROBE_PREFIX = "~probe"
+PROBE_SLOTS = 3
+
+
+def probe_clone(slot, exit_name):
+    return f"{PROBE_PREFIX}{slot}|{exit_name}"
+
 # DNS для адресов серверов подписок и для самих подписок — напрямую, без туннеля: DoH (подменить нельзя)
 # и DNS по TCP (если часы ещё не сверены и TLS не проходит). DNS провайдера не используем: в РФ/ОАЭ он
 # может вернуть «заглушку» для заблокированного имени сервера.
@@ -123,22 +135,34 @@ def build_config(subs):
     # и ВЕСЬ трафик выходит через него; вход — лишь первое звено туннеля, снаружи его не видно.
     # empty-fallback: REJECT — пустая группа (подписка не загрузилась) блокирует трафик, а не льёт
     # мимо туннеля (иначе mihomo подставил бы COMPATIBLE ≈ DIRECT — утечка).
-    auto = {"name": "AUTO", "type": "url-test", "url": TEST_URL, "interval": 300, "tolerance": 100,
-            "lazy": False, "empty-fallback": "REJECT"}
+    auto = {"name": "AUTO", "type": "select", "empty-fallback": "REJECT"}
+    fast = {"name": FAST_PREFIX, "type": "url-test", "url": TEST_URL, "interval": 300, "tolerance": 100,
+            "lazy": False, "hidden": True, "empty-fallback": "REJECT"}
     # ВХОД: автовыбор по всем подпискам + по каждой подписке отдельно + любой узел (use) + AmneziaWG (прямой).
     entry = {"name": "ENTRY", "type": "select", "proxies": ["AUTO"] + awg_names, "empty-fallback": "REJECT"}
     # ВЫХОД: «подписочный IP» (member ENTRY) + свои серверы-выходы (vless/ss). use НЕ добавляем — выбор
     # конкретного узла живёт только во ВХОДе, чтобы «выход=узел» и «вход=узел» не путались в двух меню.
     proxy = {"name": "PROXY", "type": "select", "proxies": ["ENTRY"] + exit_names, "empty-fallback": "REJECT"}
-    per_sub = []
+    per_sub, hidden, probes = [], [], []
     if use:
         # exclude-type Direct: «сервер» типа direct в подписке не должен стать выходом/входом в обход туннеля
-        auto.update({"use": use, "exclude-filter": AUTO_EXCLUDE, "exclude-type": "Direct"})
-        # автовыбор быстрейшего узла ВНУТРИ каждой подписки отдельно
+        only = {"exclude-filter": AUTO_EXCLUDE, "exclude-type": "Direct"}
+        # ~fast первым: его берёт mihomo, пока служба автовыбора не выбрала проверенный узел
+        auto.update({"proxies": [FAST_PREFIX], "use": use, **only})
+        fast.update({"use": use, **only})
+        hidden.append(fast)
+        # автовыбор лучшего узла ВНУТРИ каждой подписки отдельно
         for s in subs:
-            per_sub.append({"name": f"Авто · {s['name']}", "type": "url-test", "url": TEST_URL,
-                            "interval": 300, "tolerance": 100, "lazy": False, "empty-fallback": "REJECT",
-                            "use": [s["id"]], "exclude-filter": AUTO_EXCLUDE, "exclude-type": "Direct"})
+            fname = f"{FAST_PREFIX} · {s['id']}"
+            per_sub.append({"name": f"Авто · {s['name']}", "type": "select", "proxies": [fname],
+                            "use": [s["id"]], "empty-fallback": "REJECT", **only})
+            hidden.append(dict(fast, name=fname, use=[s["id"]]))
+        # пробники: любой узел (как во ВХОДе), рабочий трафик через них не идёт
+        for k in range(1, PROBE_SLOTS + 1):
+            hidden.append({"name": f"{PROBE_PREFIX}{k}", "type": "select", "hidden": True, "use": use,
+                           "exclude-type": "Direct", "empty-fallback": "REJECT"})
+            probes += [dict(m, name=probe_clone(k, m["name"]), **{"dialer-proxy": f"{PROBE_PREFIX}{k}"})
+                       for m in manual if m.get("dialer-proxy") == "ENTRY"]
         entry["proxies"] = ["AUTO"] + [g["name"] for g in per_sub] + awg_names
         # + каждый узел отдельно. exclude-type Direct ОБЯЗАТЕЛЕН: Direct-узел входом заставил бы свои
         # серверы звонить с реального IP Pi, а «подписочный IP» стал бы полной утечкой. AUTO_EXCLUDE
@@ -200,9 +224,9 @@ def build_config(subs):
             "proxy-server-nameserver": DIRECT_DNS,
             "direct-nameserver": DIRECT_DNS,
         },
-        "proxies": manual,
+        "proxies": manual + probes,
         "proxy-providers": providers,
-        "proxy-groups": [proxy, entry, auto] + per_sub,
+        "proxy-groups": [proxy, entry, auto] + per_sub + hidden,
         "rules": [
             "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
             "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
@@ -219,7 +243,7 @@ def build_config(subs):
         # «Без VPN»: вход через SOCKS движка обхода. Только в ENTRY (select) — ни в AUTO, ни в автовыборе
         # подписок: там прямой путь всегда «быстрее» и молча увёл бы трафик из VPN. Первым — выбран, даже
         # если пропал кэш выбора. Выход на свой сервер (dialer-proxy: ENTRY) идёт к серверу напрямую.
-        cfg["proxies"] = list(manual) + [{"name": DPI_NAME, "type": "socks5", "server": "127.0.0.1",
+        cfg["proxies"] = list(manual) + probes + [{"name": DPI_NAME, "type": "socks5", "server": "127.0.0.1",
                                           "port": DPI_PORT, "udp": True}]
         entry["proxies"] = [DPI_NAME] + entry["proxies"]
         cfg["tun"]["exclude-uid"] = [uid]          # трафик движков — мимо туннеля, без петли

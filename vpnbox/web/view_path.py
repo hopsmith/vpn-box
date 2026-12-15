@@ -77,15 +77,15 @@ def _ed_entry(s):
         return note("bad", "VPN не отвечает — выбрать вход сейчас нельзя. Перезапустите VPN (звено «vpn-box»).")
     cur, eall = s.entry_now, set(s.entry.get("all") or [])
     auto_now = node_name(s.auto.get("now", ""))
-    opts = option("entry", "AUTO", "Самый быстрый из всех подписок",
+    opts = option("entry", "AUTO", "Лучший рабочий из всех подписок",
                   esc(f"сейчас {auto_now}") if auto_now and auto_now != "REJECT" else "сервер выбирается и меняется сам",
-                  checked=cur == "AUTO", form=F, summary="VPN, самый быстрый сервер")
+                  checked=cur == "AUTO", form=F, summary="VPN, лучший рабочий сервер")
     for sub in s.subs:
         nodes = s.nodes.get(sub["id"], [])
         alive = sum(1 for x in nodes if s.alive(x))
         desc = f"отвечают {alive} из {len(nodes)}" if nodes else "узлы не загружены"
-        opts += option("entry", f"Авто · {sub['name']}", f"Самый быстрый в «{esc(sub['name'])}»", esc(desc),
-                       checked=cur == f"Авто · {sub['name']}", form=F, summary=f"VPN, самый быстрый в «{sub['name']}»")
+        opts += option("entry", f"Авто · {sub['name']}", f"Лучший рабочий в «{esc(sub['name'])}»", esc(desc),
+                       checked=cur == f"Авто · {sub['name']}", form=F, summary=f"VPN, лучший рабочий в «{sub['name']}»")
     html = f'<fieldset><legend class=sr>Через что подключаемся</legend><p class=grp>VPN — сервер выбирается сам</p><div class=opts>{opts}</div>'
     html += _server_list(s, cur)
     awg = [x for x in s.servers if x.get("type") == "awg" and x["name"] in eall]

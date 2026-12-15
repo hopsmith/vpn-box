@@ -38,6 +38,7 @@ ADDED_BY_UPDATE = ["/etc/systemd/system/vpnbox-*.service", "/etc/systemd/system/
 WHOLE_DIRS = ["/usr/local/lib/vpnbox", "/usr/local/share/vpnbox"]
 CONFIGS = [SETTINGS, SUBS, SERVERS, SECRET_FILE]   # в копии — только для ручного восстановления
 UPD_WHAT = {"mihomo": "VPN (mihomo)", "vpnbox-web": "панель", "vpnbox-netd": "выбор режима Wi-Fi",
+            "vpnbox-pilot": "автовыбор входа",
             "vpnbox-dpi": "обход блокировок", "vpnbox-zapret2": "обход блокировок zapret2",
             "killswitch": "защита от утечек", "api": "управление VPN", "panel": "страница панели"}
 
@@ -172,7 +173,7 @@ def upd_install(src, step):
 def upd_health():
     """Что сейчас работает — для сравнения до и после обновления. panel — версия, которую показывает панель."""
     h = {u: run(["systemctl", "is-active", u])[1] == "active"
-         for u in ("mihomo", "vpnbox-web", "vpnbox-netd", "vpnbox-dpi", "vpnbox-zapret2")}
+         for u in ("mihomo", "vpnbox-web", "vpnbox-netd", "vpnbox-pilot", "vpnbox-dpi", "vpnbox-zapret2")}
     h["killswitch"] = killswitch_active()
     h["api"] = api("GET", "/version") is not None
     h["panel"] = panel_version()
@@ -190,7 +191,7 @@ def panel_version():
 
 
 def upd_pids():
-    return {u: run(["systemctl", "show", "-p", "MainPID", "--value", u])[1] for u in ("mihomo", "vpnbox-web", "vpnbox-netd")}
+    return {u: run(["systemctl", "show", "-p", "MainPID", "--value", u])[1] for u in ("mihomo", "vpnbox-web", "vpnbox-netd", "vpnbox-pilot")}
 
 
 def upd_verify(before, version, wait=90):
@@ -300,10 +301,12 @@ def upd_restore(path):
                 os.remove(p)
     run(["systemctl", "daemon-reload"])
     # служба, которая падала после обновления, могла упереться в лимит перезапусков systemd
-    run(["systemctl", "reset-failed", "mihomo", "vpnbox-web", "vpnbox-netd", "vpnbox-dpi", "vpnbox-zapret2"])
+    run(["systemctl", "reset-failed", "mihomo", "vpnbox-web", "vpnbox-netd", "vpnbox-pilot", "vpnbox-dpi",
+         "vpnbox-zapret2"])
     run(["nmcli", "con", "reload"])
     run(["sysctl", "-q", "-p", "/etc/sysctl.d/90-vpnbox.conf"])
     run(["/usr/bin/python3", "/usr/local/bin/vpnbox", "gen"], timeout=60)
     run(["systemctl", "restart", "vpnbox-killswitch"])
     run(["systemctl", "try-restart", "vpnbox-dpi", "vpnbox-zapret2"])
     run(["systemctl", "restart", "mihomo", "vpnbox-netd", "vpnbox-web"], timeout=120)
+    run(["systemctl", "try-restart", "vpnbox-pilot"])

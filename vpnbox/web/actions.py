@@ -76,9 +76,9 @@ def _switch_mode(to_dpi):
 def entry_label(entry):
     """Вход словами: для сообщения о результате."""
     if entry == "AUTO":
-        return "самый быстрый сервер"
+        return "лучший рабочий сервер"
     if entry.startswith("Авто · "):
-        return f"самый быстрый в «{entry[7:]}»"
+        return f"лучший рабочий в «{entry[7:]}»"
     if any(s["name"] == entry for s in load_servers()):
         return f"свой сервер «{entry}»"
     return node_name(entry)

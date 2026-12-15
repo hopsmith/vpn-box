@@ -1,0 +1,15 @@
+[Unit]
+Description=vpnbox entry auto-selection (checks entry -> exit chains, switches to a working entry)
+After=mihomo.service
+Wants=mihomo.service
+ConditionPathExists=!/boot/firmware/vpnbox-disable
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/vpnbox pilot
+# остановилась или упала — вход снова выбирает mihomo, а не остаётся закреплённым
+ExecStopPost=/usr/bin/python3 /usr/local/bin/vpnbox pilot --release
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

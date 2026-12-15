@@ -206,6 +206,7 @@ install_steps() {
     say "службы systemd, профили NetworkManager, сеть и время"
     install -m644 "$SRC"/systemd/mihomo.service "$SRC"/systemd/vpnbox-web.service \
                   "$SRC"/systemd/vpnbox-killswitch.service "$SRC"/systemd/vpnbox-netd.service \
+                  "$SRC"/systemd/vpnbox-pilot.service \
                   "$SRC"/systemd/vpnbox-diag.service "$SRC"/systemd/vpnbox-diag.timer \
                   "$SRC"/systemd/vpnbox-dpi.service "$SRC"/systemd/vpnbox-zapret2.service \
                   /etc/systemd/system/
@@ -262,7 +263,7 @@ install_steps() {
 
     # ---- включить и запустить ---------------------------------------------------
     say "включаю службы"
-    for u in ssh vpnbox-killswitch mihomo vpnbox-web vpnbox-netd vpnbox-diag.timer; do
+    for u in ssh vpnbox-killswitch mihomo vpnbox-web vpnbox-netd vpnbox-pilot vpnbox-diag.timer; do
         systemctl enable "$u"
     done
     systemctl restart vpnbox-killswitch
@@ -288,7 +289,7 @@ install_steps() {
     # ---- запуск ----------------------------------------------------------------
     # движки «Без VPN» перезапускаются, только если режим включён (тогда службы запущены)
     systemctl try-restart vpnbox-dpi vpnbox-zapret2 || true
-    systemctl restart mihomo vpnbox-web vpnbox-netd
+    systemctl restart mihomo vpnbox-web vpnbox-netd vpnbox-pilot
     /usr/local/bin/vpnbox-diag || true
     echo DONE
 }
