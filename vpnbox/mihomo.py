@@ -7,7 +7,7 @@ import urllib.request
 
 from .config import load_servers, load_settings, load_subs, secret
 from .dpi import DPI_DNS, DPI_NAME, DPI_PORT, dpi_uid
-from .links import awg_opts
+from .links import awg_opts, keepalive_secs
 from .network import CONTROL_IP
 from .system import write_file
 
@@ -90,7 +90,7 @@ def manual_proxies():
                 "server": s["server"], "port": int(s["port"]),
                 "private-key": s["private_key"], "public-key": s["peer_public_key"],
                 "ip": s.get("address", "10.8.1.2/32"), "allowed-ips": ["0.0.0.0/0"],
-                "udp": True, "persistent-keepalive": int(s.get("keepalive", 25) or 25),
+                "udp": True, "persistent-keepalive": keepalive_secs(s.get("keepalive")),
                 # AmneziaWG пробивает DPI сам — НАПРЯМУЮ, без dialer-proxy (цепь за TCP-подпиской не нужна)
             }
             if s.get("psk"):

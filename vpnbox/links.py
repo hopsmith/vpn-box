@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import secrets
 import uuid
 import zlib
@@ -44,6 +45,20 @@ def parse_vless_grpc(link, name=""):
             "encryption": enc, "service_name": q["serviceName"]}
 
 
+AWG_V3_INI = {"headerprotectionkey": "header-protection-key", "contentpaddingaddition": "content-padding-addition",
+              "rekeyaftertime": "rekey-after-time", "rekeytimeout": "rekey-timeout",
+              "rejectaftertime": "reject-after-time", "keepalivetimeout": "keepalive-timeout",
+              "maxhandshakeattempts": "max-handshake-attempts", "randomtrailers": "random-trailers",
+              "disablecookies": "disable-cookies"}
+
+
+def keepalive_secs(v, default=25):
+    """PersistentKeepalive: число или диапазон AmneziaWG v3 («25-35») -> секунды (int) для mihomo,
+    который принимает только число: берётся нижняя граница диапазона."""
+    m = re.match(r"\s*(\d+)", str(v if v not in (None, "") else default))
+    return int(m.group(1)) if m else default
+
+
 def awg_opts(a):
     """Параметры AmneziaWG -> amnezia-wg-option mihomo. h*/i* остаются СТРОКАМИ (диапазоны v2 вида
     «100000-199999» должны пережить JSON->YAML), числовые jc/jmin/jmax/s1-s4 — int. version:3
@@ -65,7 +80,8 @@ def awg_opts(a):
         o["version"] = 3
         for k in v3:
             if a.get(k) not in (None, ""):
-                o[k] = a[k]
+                o[k] = (str(a[k]).strip().lower() in ("1", "true", "yes", "on")
+                        if k in ("random-trailers", "disable-cookies") else str(a[k]))
     return o
 
 
@@ -129,6 +145,10 @@ def parse_awg_conf(text, name=""):
         return None
     awg = {k: iface[k] for k in ("jc", "jmin", "jmax", "s1", "s2", "s3", "s4",
                                  "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5") if k in iface}
+    # AmneziaWG v3: в .conf ключи слитно (HeaderProtectionKey), в mihomo — через дефис
+    for ini, opt in AWG_V3_INI.items():
+        if iface.get(ini):
+            awg[opt] = iface[ini]
     rec = {"id": "a" + uuid.uuid4().hex[:8], "name": (name or "Amnezia AWG").strip()[:40] or "Amnezia AWG",
            "type": "awg", "server": host.strip("[]"), "port": int(port),
            "private_key": iface["privatekey"], "peer_public_key": peer["publickey"],

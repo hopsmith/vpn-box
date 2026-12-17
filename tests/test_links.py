@@ -67,6 +67,38 @@ AllowedIPs = 0.0.0.0/0
         self.assertIsNotNone(r)
         self.assertEqual((r["type"], r["name"]), ("awg", "Мой AWG"))
 
+    def test_v3_conf_keeps_header_protection_and_ranges(self):
+        # конфиг AmneziaWG v3 (новые клиенты Amnezia): без этих полей рукопожатие не проходит
+        conf = """[Interface]
+Address = 10.0.0.2/32
+PrivateKey = cHJpdmF0ZQ==
+Jc = 5
+S3 = 12
+H1 = 1
+HeaderProtectionKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+RekeyAfterTime = 100-120
+MaxHandshakeAttempts = 15-20
+RandomTrailers = true
+[Peer]
+PublicKey = cHVibGlj
+Endpoint = example.net:5582
+PersistentKeepalive = 25-35
+"""
+        rec = parse_awg_conf(conf, "v3")
+        from unittest import mock
+
+        from vpnbox import mihomo
+        with mock.patch.object(mihomo, "load_servers", return_value=[rec]):
+            p = mihomo.manual_proxies()[0]
+        o = p["amnezia-wg-option"]
+        self.assertEqual(o["version"], 3)
+        self.assertEqual(o["header-protection-key"], "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+        self.assertEqual(o["rekey-after-time"], "100-120")
+        self.assertEqual(o["max-handshake-attempts"], "15-20")
+        self.assertIs(o["random-trailers"], True)
+        self.assertEqual((o["jc"], o["s3"], o["h1"]), (5, 12, "1"))
+        self.assertEqual(p["persistent-keepalive"], 25)
+
     def test_premium_key_is_not_a_server(self):
         key = amnezia_url({"api_config": {"key": "x"}, "auth_data": {"api_key": "y"}})
         self.assertTrue(amnezia_is_premium_key(key))
